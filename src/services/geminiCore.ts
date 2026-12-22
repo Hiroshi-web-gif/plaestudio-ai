@@ -17,6 +17,26 @@ export interface DetectRequestParams {
   sourceLanguage: SourceLanguage;
   includeSfx?: boolean;
   model?: string;
+  exactModel?: boolean;
+}
+
+export interface DetectAndTranslateParams {
+  imageBase64: string;
+  mimeType: string;
+  readingDirection: ReadingDirection;
+  sourceLanguage: SourceLanguage;
+  tonePreset: TonePreset;
+  glossary: GlossaryEntry[];
+  rollingSummary?: string;
+  includeSfx?: boolean;
+  model?: string;
+  exactModel?: boolean;
+}
+
+export interface DetectAndTranslateResult {
+  blocks: (DetectedRawBlock & { translatedText: string })[];
+  rollingSummary: string;
+  usedModel: string;
 }
 
 export interface CleanRequestParams {
@@ -25,6 +45,7 @@ export interface CleanRequestParams {
   cleaningScope?: CleaningScope;
   customPrompt?: string;
   model?: string;
+  exactModel?: boolean;
 }
 
 export interface TranslatePageInput {
@@ -45,6 +66,7 @@ export interface TranslateBatchParams {
   glossary: GlossaryEntry[];
   rollingSummary?: string;
   model?: string;
+  exactModel?: boolean;
 }
 
 export interface TranslateBatchResult {
@@ -70,16 +92,22 @@ export interface CleanResult {
   usedModel: string;
 }
 
-const TEXT_FALLBACK_CHAIN = [
-  'gemini-helium',
-  'gemini-3.8-flash',
+export const TEXT_FALLBACK_CHAIN = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-helium',
+  'gemini-flash-lite-latest',
+  'gemini-2.0-flash',
 ];
-const IMAGE_FALLBACK_CHAIN = [
+export const IMAGE_FALLBACK_CHAIN = [
   'gemini-nano-banana-3',
   'gemini-nano-banana-2.1',
   'gemini-3.1-flash-image',
+  'gemini-3.1-flash-lite-image',
   'gemini-2.5-flash-image',
 ];
 
@@ -344,7 +372,10 @@ export async function detectPageTextBlocks(
     required: ['blocks'],
   };
 
-  const candidates = buildFallbackList(params.model, TEXT_FALLBACK_CHAIN);
+  const candidates =
+    params.exactModel && params.model?.trim()
+      ? [params.model.trim()]
+      : buildFallbackList(params.model, TEXT_FALLBACK_CHAIN);
 
   return callWithModelFallback(
     candidates,
@@ -411,13 +442,192 @@ export async function detectPageTextBlocks(
 }
 
 /**
+ * 1-Pass Multimodal OCR + Context-Aware Thai Translation:
+ * Extracts bounding boxes, metadata (hasBubble/hasOutline), natural Thai translations,
+ * and updated rollingSummary in a SINGLE API request (cuts quota consumption by 50%).
+ */
+export async function detectAndTranslatePage(
+  ai: GoogleGenAI,
+  params: DetectAndTranslateParams
+): Promise<DetectAndTranslateResult> {
+  const orderInstruction =
+    params.readingDirection === 'rtl'
+      ? 'Sort all detected blocks in authentic Japanese Manga reading order: Top panel to Bottom panel, and within each row/panel from RIGHT to LEFT.'
+      : 'Sort all detected blocks in Manhwa / Western Comic reading order: Top to Bottom, and within each row/panel from LEFT to RIGHT.';
+
+  const presetObj = TONE_PRESETS.find((t) => t.id === params.tonePreset) ?? TONE_PRESETS[0];
+  const includeSfx = params.includeSfx !== false;
+
+  const glossaryLines = params.glossary
+    .filter((g) => g.source.trim() && g.target.trim())
+    .map((g) => `- "${g.source.trim()}" => "${g.target.trim()}"${g.note ? ` (${g.note})` : ''}`);
+
+  const prompt = [
+    'You are an expert manga/manhwa OCR, layout analysis, and Thai comic localization engine.',
+    includeSfx
+      ? 'In a SINGLE pass, detect EVERY visible text region on this comic page (dialogue bubbles, thought clouds, shouts, narration boxes, floating dialogue, and SFX), extract originalText, AND translate each block directly into natural, idiomatic, concise Thai.'
+      : 'In a SINGLE pass, detect all dialogue, thought, shout/burst bubbles, narration boxes, and floating dialogue text on this comic page (SKIP artistic SFX/onomatopoeia and background signage), extract originalText, AND translate each block directly into natural, idiomatic, concise Thai.',
+    `Source language hint: ${langLabel(params.sourceLanguage)}.`,
+    orderInstruction,
+    `Genre & Tone Preset: ${presetObj.label}`,
+    `Style Guideline: ${presetObj.instruction}`,
+    glossaryLines.length > 0
+      ? `MANDATORY GLOSSARY (MUST follow strictly everywhere):\n${glossaryLines.join('\n')}`
+      : 'No mandatory glossary entries provided.',
+    params.rollingSummary?.trim()
+      ? `ROLLING STORY CONTEXT FROM PREVIOUS PAGES (preserve pronouns, voice, continuity):\n${params.rollingSummary.trim()}`
+      : 'This is the beginning of the chapter.',
+    'Rules:',
+    '1. box_2d MUST be [ymin, xmin, ymax, xmax] normalized strictly to integers between 0 and 1000 relative to the full image.',
+    '2. Tightly enclose the text inside each bubble/region; do NOT merge separate bubbles.',
+    '3. Keep multi-line text inside the same bubble together in one block.',
+    '4. Transcribe originalText faithfully in the source language (remove duplicate ruby/furigana).',
+    '5. Translate into concise, natural Thai suited for comic speech bubbles. For SFX blocks, use expressive Thai sound effects (e.g. ครืนนน!, ปัง!, วูบบ!).',
+    '6. Classify category accurately as one of: "dialogue", "thought", "shout", "narration", "sfx".',
+    '7. Estimate textColor and bgColor as 6-digit hex strings (e.g. "#000000", "#FFFFFF").',
+    '8. Set isVertical accurately.',
+    '9. Set hasBubble to true if enclosed inside a solid speech/thought/narration box, false if floating directly over artwork/screentone.',
+    '10. Set hasOutline to true if letters have a contrasting white/black outer stroke/halo, otherwise false.',
+    '11. Update rollingSummary with a concise 2-4 sentence Thai summary of key characters, pronouns, tone, and plot progress for the next page.',
+    '12. Assign unique short string IDs "b1", "b2", "b3" in reading order.',
+  ].join('\n\n');
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      rollingSummary: {
+        type: Type.STRING,
+        description: 'Concise Thai story context & pronoun summary for the next page.',
+      },
+      blocks: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.STRING },
+            box_2d: {
+              type: Type.ARRAY,
+              items: { type: Type.NUMBER },
+              description: '[ymin, xmin, ymax, xmax] normalized 0-1000',
+            },
+            originalText: { type: Type.STRING },
+            translatedText: { type: Type.STRING, description: 'Natural concise Thai translation' },
+            category: {
+              type: Type.STRING,
+              enum: ['dialogue', 'thought', 'shout', 'narration', 'sfx'],
+            },
+            textColor: { type: Type.STRING },
+            bgColor: { type: Type.STRING },
+            isVertical: { type: Type.BOOLEAN },
+            hasBubble: { type: Type.BOOLEAN },
+            hasOutline: { type: Type.BOOLEAN },
+          },
+          required: [
+            'id',
+            'box_2d',
+            'originalText',
+            'translatedText',
+            'category',
+            'textColor',
+            'bgColor',
+            'isVertical',
+            'hasBubble',
+            'hasOutline',
+          ],
+        },
+      },
+    },
+    required: ['rollingSummary', 'blocks'],
+  };
+
+  const candidates =
+    params.exactModel && params.model?.trim()
+      ? [params.model.trim()]
+      : buildFallbackList(params.model, TEXT_FALLBACK_CHAIN);
+
+  return callWithModelFallback(
+    candidates,
+    async (model) => {
+      const response = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            inlineData: {
+              mimeType: params.mimeType || 'image/jpeg',
+              data: params.imageBase64,
+            },
+          },
+          { text: prompt },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema,
+          temperature: 0.25,
+        },
+      });
+
+      const rawText = response.text ?? '';
+      if (!rawText.trim()) {
+        throw new Error('Gemini ไม่ได้ส่งข้อความ JSON กลับมา');
+      }
+
+      const parsed = parseJsonSafe(rawText) as {
+        rollingSummary?: string;
+        blocks?: (Partial<DetectedRawBlock> & { translatedText?: string })[];
+      };
+      const rawBlocks = Array.isArray(parsed?.blocks) ? parsed.blocks : [];
+
+      const cleanedBlocks = rawBlocks
+        .filter((b) => Array.isArray(b.box_2d) && b.box_2d.length === 4 && (b.originalText ?? '').trim().length > 0)
+        .map((b, idx): DetectedRawBlock & { translatedText: string } => {
+          const [ry1, rx1, ry2, rx2] = b.box_2d as number[];
+          const ymin = clampCoord(Math.min(ry1, ry2));
+          const ymax = clampCoord(Math.max(ry1, ry2));
+          const xmin = clampCoord(Math.min(rx1, rx2));
+          const xmax = clampCoord(Math.max(rx1, rx2));
+          const validCat: BlockCategory =
+            b.category === 'thought' ||
+            b.category === 'shout' ||
+            b.category === 'narration' ||
+            b.category === 'sfx'
+              ? b.category
+              : 'dialogue';
+          return {
+            id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `b${idx + 1}`,
+            box_2d: [ymin, xmin, Math.max(ymin + 12, ymax), Math.max(xmin + 12, xmax)],
+            originalText: String(b.originalText).trim(),
+            translatedText: String(b.translatedText ?? '').trim(),
+            category: validCat,
+            textColor: normalizeHex(b.textColor, validCat === 'sfx' ? '#FFFFFF' : '#111111'),
+            bgColor: normalizeHex(b.bgColor, '#FFFFFF'),
+            isVertical: Boolean(b.isVertical),
+            hasBubble: typeof b.hasBubble === 'boolean' ? b.hasBubble : validCat !== 'sfx',
+            hasOutline: typeof b.hasOutline === 'boolean' ? b.hasOutline : validCat === 'sfx',
+          };
+        })
+        .filter((b) => includeSfx || b.category !== 'sfx');
+
+      return {
+        blocks: cleanedBlocks,
+        rollingSummary: String(parsed?.rollingSummary ?? ''),
+        usedModel: model,
+      };
+    },
+    'เกิดข้อผิดพลาดในการดึงข้อความและแปลภาษาไทย'
+  );
+}
+
+/**
  * Step 2B: AI Image Cleaning / Inpainting via Gemini Nano Banana native image editing
  */
 export async function cleanPageWithAI(
   ai: GoogleGenAI,
   params: CleanRequestParams
 ): Promise<CleanResult> {
-  const candidates = buildFallbackList(params.model, IMAGE_FALLBACK_CHAIN);
+  const candidates =
+    params.exactModel && params.model?.trim()
+      ? [params.model.trim()]
+      : buildFallbackList(params.model, IMAGE_FALLBACK_CHAIN);
 
   return callWithModelFallback(
     candidates,
@@ -534,7 +744,10 @@ export async function translatePagesBatch(
     required: ['rollingSummary', 'pages'],
   };
 
-  const candidates = buildFallbackList(params.model, TEXT_FALLBACK_CHAIN);
+  const candidates =
+    params.exactModel && params.model?.trim()
+      ? [params.model.trim()]
+      : buildFallbackList(params.model, TEXT_FALLBACK_CHAIN);
 
   return callWithModelFallback(
     candidates,

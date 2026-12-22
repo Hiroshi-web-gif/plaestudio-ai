@@ -25,6 +25,7 @@ interface HeaderBarProps {
   hasPages: boolean;
   activePage: MangaPage | null;
   hasApiKey: boolean;
+  apiKeyCount?: number;
   canUndo: boolean;
   canRedo: boolean;
   progress: PipelineProgress;
@@ -49,6 +50,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   hasPages,
   activePage,
   hasApiKey,
+  apiKeyCount = 0,
   canUndo,
   canRedo,
   progress,
@@ -153,8 +155,12 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         >
           <span className={`w-1.5 h-1.5 rounded-full xl:hidden ${hasApiKey ? 'bg-emerald-400' : 'bg-amber-400'}`} />
           <KeyRound className="w-3 h-3 hidden xl:block" />
-          <span className="xl:hidden">API</span>
-          <span className="hidden xl:inline">{hasApiKey ? 'เชื่อมต่อ Gemini API แล้ว' : 'โหมดสาธิต / ใส่ API Key'}</span>
+          <span className="xl:hidden">{hasApiKey ? `API (${Math.max(1, apiKeyCount)})` : 'API'}</span>
+          <span className="hidden xl:inline">
+            {hasApiKey
+              ? `เชื่อมต่อ Gemini (${Math.max(1, apiKeyCount)} คีย์ • โควต้าชิลด์)`
+              : 'โหมด Local ฟรี / ใส่ API Key'}
+          </span>
         </button>
       </div>
 

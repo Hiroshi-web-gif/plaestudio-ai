@@ -3,11 +3,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Plugin } from 'vite';
 import {
   cleanPageWithAI,
+  detectAndTranslatePage,
   detectPageTextBlocks,
   translatePagesBatch,
 } from '../src/services/geminiCore';
 import type {
   CleanRequestParams,
+  DetectAndTranslateParams,
   DetectRequestParams,
   TranslateBatchParams,
 } from '../src/services/geminiCore';
@@ -85,6 +87,12 @@ export function geminiApiPlugin(): Plugin {
           if (url === '/api/gemini/detect') {
             const body = await readJsonBody<DetectRequestParams>(req);
             const result = await detectPageTextBlocks(ai, body);
+            return sendJson(res, 200, result);
+          }
+
+          if (url === '/api/gemini/detect-translate') {
+            const body = await readJsonBody<DetectAndTranslateParams>(req);
+            const result = await detectAndTranslatePage(ai, body);
             return sendJson(res, 200, result);
           }
 

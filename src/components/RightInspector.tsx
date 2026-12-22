@@ -813,8 +813,85 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </button>
               </div>
               <p className="text-[9.5px] text-[#7D8AA5] leading-relaxed">
-                หากยังไม่ใส่คีย์ ระบบสามารถรันหน้าตัวอย่างในโหมดสาธิตได้ทันที และคีย์จะถูกเก็บไว้ในเครื่องของคุณเท่านั้น
+                หากยังไม่ใส่คีย์ ระบบสามารถจับกรอบบอลลูน/คลีนภาพแบบ Local ฟรี 100% หรือรันหน้าตัวอย่างได้ทันที และคีย์จะเก็บไว้ในเครื่องของคุณเท่านั้น
               </p>
+
+              {/* Quota-Shield Controls */}
+              <div className="pt-2 border-t border-[#2A3042] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-semibold text-emerald-300">
+                    ระบบป้องกันโควต้าเต็ม (Quota-Shield)
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-[9px] font-semibold">
+                    {(() => {
+                      const cnt = [settings.apiKey, settings.extraApiKeys]
+                        .join('\n')
+                        .split(/[\r\n,;]+/)
+                        .map((s) => s.trim())
+                        .filter((s, idx, arr) => s.length >= 12 && arr.indexOf(s) === idx).length;
+                      const effective = cnt > 0 ? cnt : hasServerKey ? 1 : 0;
+                      return effective > 0
+                        ? `พร้อมสลับ: ${effective} คีย์ × 9 โมเดล`
+                        : 'พร้อมโหมด Local ฟรี';
+                    })()}
+                  </span>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="textarea-extra-api-keys"
+                    className="block text-[9.5px] text-[#94A0B8] mb-1"
+                  >
+                    คีย์สำรองเพิ่มเติม (ใส่หลายคีย์ บรรทัดละ 1 คีย์ เพื่อสลับอัตโนมัติ)
+                  </label>
+                  <textarea
+                    id="textarea-extra-api-keys"
+                    rows={2}
+                    value={settings.extraApiKeys}
+                    onChange={(e) => onUpdateSettings({ extraApiKeys: e.target.value })}
+                    placeholder={'AIza... (คีย์สำรองที่ 2)\nAIza... (คีย์สำรองที่ 3)'}
+                    className="w-full rounded-lg bg-[#0F1117] border border-[#323A52] focus:border-emerald-500 focus:outline-none px-2.5 py-1.5 text-[10.5px] text-white font-mono resize-y"
+                  />
+                </div>
+
+                <label
+                  htmlFor="toggle-auto-wait-quota"
+                  className="flex items-start gap-2 text-[10.5px] text-[#E2E8F0] cursor-pointer select-none"
+                >
+                  <input
+                    id="toggle-auto-wait-quota"
+                    type="checkbox"
+                    checked={settings.autoWaitQuota}
+                    onChange={(e) => onUpdateSettings({ autoWaitQuota: e.target.checked })}
+                    className="mt-0.5 w-3.5 h-3.5 rounded border-[#3A4259] bg-[#0F1117] accent-emerald-500 cursor-pointer shrink-0"
+                  />
+                  <span>
+                    <strong className="font-medium text-white">รอเวลาโควต้ารีเซ็ตอัตโนมัติ</strong>
+                    <span className="block text-[9.5px] text-[#7D8AA5]">
+                      ไม่เด้งหลุดเมื่อติด 429/503 — นับถอยหลังแล้วแปลต่อทันที
+                    </span>
+                  </span>
+                </label>
+
+                <label
+                  htmlFor="toggle-single-pass"
+                  className="flex items-start gap-2 text-[10.5px] text-[#E2E8F0] cursor-pointer select-none"
+                >
+                  <input
+                    id="toggle-single-pass"
+                    type="checkbox"
+                    checked={settings.singlePassAutoAll}
+                    onChange={(e) => onUpdateSettings({ singlePassAutoAll: e.target.checked })}
+                    className="mt-0.5 w-3.5 h-3.5 rounded border-[#3A4259] bg-[#0F1117] accent-indigo-500 cursor-pointer shrink-0"
+                  />
+                  <span>
+                    <strong className="font-medium text-white">ประหยัดโควต้า 2 เท่า (1-Pass)</strong>
+                    <span className="block text-[9.5px] text-[#7D8AA5]">
+                      ดึงข้อความ + แปลไทยในรอบเดียวเมื่อกดแปลครบจบ
+                    </span>
+                  </span>
+                </label>
+              </div>
 
               <div>
                 <label className="block text-[10px] text-[#94A0B8] mb-1">
@@ -936,7 +1013,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       <Zap className="w-3 h-3" />
                       คลีนไว Local
                     </div>
-                    <div className="text-[9px] opacity-80 mt-0.5">ฟรี ทันที (บอลลูนขาว/ดำ)</div>
+                    <div className="text-[9px] opacity-80 mt-0.5">ฟรี 100% ไม่เสียโควต้า (บอลลูน + ซ่อมฉากหลัง)</div>
                   </button>
                 </div>
               </div>

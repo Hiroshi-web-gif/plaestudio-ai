@@ -39,11 +39,19 @@ export type ImageModelId =
   | 'gemini-nano-banana-3'
   | 'gemini-nano-banana-2.1'
   | 'gemini-3.1-flash-image'
+  | 'gemini-3.1-flash-lite-image'
+  | 'gemini-2.5-flash-image'
   | 'gemini-3-pro-image';
 
 export type TextModelId =
-  | 'gemini-helium'
+  | 'gemini-2.5-flash'
+  | 'gemini-2.5-flash-lite'
   | 'gemini-3.8-flash'
+  | 'gemini-3.5-flash'
+  | 'gemini-3.5-flash-lite'
+  | 'gemini-3.1-flash-lite'
+  | 'gemini-helium'
+  | 'gemini-2.0-flash'
   | 'gemini-4-neon'
   | 'gemini-4-carbon';
 
@@ -138,6 +146,9 @@ export interface GlossaryEntry {
 
 export interface StudioSettings {
   apiKey: string;
+  extraApiKeys: string;
+  autoWaitQuota: boolean;
+  singlePassAutoAll: boolean;
   textModel: TextModelId;
   imageModel: ImageModelId;
   readingDirection: ReadingDirection;
@@ -163,6 +174,7 @@ export interface PipelineProgress {
   current: number;
   total: number;
   detail?: string;
+  cooldownSeconds?: number;
 }
 
 export interface ToastMessage {
@@ -245,8 +257,14 @@ export const SOURCE_LANGUAGES: { id: SourceLanguage; label: string }[] = [
 ];
 
 export const TEXT_MODEL_OPTIONS: { id: TextModelId; label: string; desc: string }[] = [
-  { id: 'gemini-helium', label: 'Gemini Helium (แนะนำ)', desc: 'เร็ว แม่นยำสูงสุดสำหรับ OCR & แปลบริบท' },
-  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', desc: 'รุ่นเสถียร เร็วและประหยัดโทเคน' },
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (แนะนำ • โควต้าฟรีสูง)', desc: 'เสถียร แม่นยำ โควต้าสูงสำหรับ OCR & แปลบริบท' },
+  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (โควต้าสูงสุด • เร็วพิเศษ)', desc: 'ประหยัดและเร็วที่สุด เหมาะกับรันทั้งตอนไม่สะดุด' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', desc: 'รุ่นใหม่ เร็วและประหยัดโทเคน' },
+  { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash', desc: 'สมดุลความแม่นยำและโควต้า' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite', desc: 'รุ่นเบา โควต้าแยกต่างหาก' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite', desc: 'สำรองความเร็วสูง' },
+  { id: 'gemini-helium', label: 'Gemini Helium', desc: 'เร็ว แม่นยำสูง (สลับหนีอัตโนมัติหาก 503)' },
+  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash', desc: 'โมเดลสำรองความเสถียรสูง' },
   { id: 'gemini-4-neon', label: 'Gemini 4 Neon', desc: 'เน้นความละเอียดทางภาษาขั้นสูง' },
   { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', desc: 'Reasoning ลึกสุดสำหรับบทซับซ้อน' },
 ];
@@ -255,6 +273,8 @@ export const IMAGE_MODEL_OPTIONS: { id: ImageModelId; label: string; desc: strin
   { id: 'gemini-nano-banana-3', label: 'Nano Banana 3 (แนะนำ)', desc: 'รุ่นล่าสุด คมชัด ลบตัวอักษรเนียนสุด' },
   { id: 'gemini-nano-banana-2.1', label: 'Nano Banana 2.1', desc: 'สมดุลความเร็วและคุณภาพระดับสตูดิโอ' },
   { id: 'gemini-3.1-flash-image', label: 'Gemini 3.1 Flash Image', desc: 'ประมวลผลไว เหมาะกับงานจำนวนมาก' },
+  { id: 'gemini-3.1-flash-lite-image', label: 'Gemini 3.1 Flash-Lite Image', desc: 'รุ่นเบา โควต้าสำรอง' },
+  { id: 'gemini-2.5-flash-image', label: 'Gemini 2.5 Flash Image', desc: 'รุ่นเสถียร สำรองเมื่อรุ่นใหม่เต็ม' },
   { id: 'gemini-3-pro-image', label: 'Gemini 3 Pro Image', desc: 'Reasoning ภาพละเอียดสำหรับฉากซับซ้อน' },
 ];
 
@@ -299,10 +319,13 @@ export const DEFAULT_GLOSSARY: GlossaryEntry[] = [
 
 export const DEFAULT_SETTINGS: StudioSettings = {
   apiKey: '',
-  textModel: 'gemini-helium',
+  extraApiKeys: '',
+  autoWaitQuota: true,
+  singlePassAutoAll: true,
+  textModel: 'gemini-2.5-flash',
   imageModel: 'gemini-nano-banana-3',
   readingDirection: 'rtl',
-  cleaningMode: 'ai',
+  cleaningMode: 'local',
   cleaningScope: 'all',
   sourceLanguage: 'auto',
   tonePreset: 'general',

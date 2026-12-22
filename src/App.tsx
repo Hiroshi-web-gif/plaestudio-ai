@@ -31,6 +31,7 @@ export function App() {
         hasPages={studio.pages.length > 0}
         activePage={studio.activePage}
         hasApiKey={studio.hasApiKey}
+        apiKeyCount={studio.apiKeyCount}
         canUndo={studio.canUndo}
         canRedo={studio.canRedo}
         progress={studio.progress}
@@ -52,7 +53,7 @@ export function App() {
         onExportStitch={() => studio.handleExportStitch()}
       />
 
-      <PipelineProgressBar progress={studio.progress} />
+      <PipelineProgressBar progress={studio.progress} onCancel={studio.cancelPipeline} />
 
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
         <div

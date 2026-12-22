@@ -15,10 +15,15 @@ import { DEFAULT_GLOSSARY, DEFAULT_SETTINGS } from '../types/studio';
 import {
   checkServerApiKeyStatus,
   formatGeminiErrorInThai,
+  isAbortError,
+  isDailyOrZeroQuotaError,
+  parseApiKeyPool,
   runCleanPageWithAI,
+  runDetectAndTranslatePage,
   runDetectTextBlocks,
   runTranslatePagesBatch,
 } from '../services/geminiService';
+import type { QuotaExecutionContext } from '../services/geminiService';
 import {
   exportAllPagesPdf,
   exportBatchPsdZip,
@@ -37,6 +42,7 @@ import {
   recleanSingleBlockLocally,
   sliceExistingPage,
 } from '../utils/imageProcessing';
+import { detectTextRegionsLocally } from '../utils/localTextDetector';
 import { createSampleMangaPage, createSampleManhwaPages } from '../utils/sampleGenerator';
 import {
   autoFitBlockFontSize,
@@ -46,6 +52,7 @@ import {
 } from '../utils/thaiTypography';
 
 const SETTINGS_STORAGE_KEY = 'plaestudio_settings_v1';
+const QUOTA_SHIELD_MIGRATION_KEY = 'plaestudio_quota_shield_v2';
 const GLOSSARY_STORAGE_KEY = 'plaestudio_glossary_v1';
 const MAX_HISTORY_PER_PAGE = 40;
 const TRANSLATION_BATCH_SIZE = 12;
@@ -58,8 +65,22 @@ interface HistoryStack {
 function loadSettings(): StudioSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<StudioSettings>) };
+    const merged: StudioSettings = raw
+      ? { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<StudioSettings>) }
+      : { ...DEFAULT_SETTINGS };
+
+    // One-time migration: switch existing users to 0-quota local cleaning & high-quota 2.5-flash
+    if (!localStorage.getItem(QUOTA_SHIELD_MIGRATION_KEY)) {
+      localStorage.setItem(QUOTA_SHIELD_MIGRATION_KEY, '1');
+      merged.cleaningMode = 'local';
+      if (merged.textModel === 'gemini-helium') {
+        merged.textModel = 'gemini-2.5-flash';
+      }
+      merged.autoWaitQuota = true;
+      merged.singlePassAutoAll = true;
+    }
+
+    return merged;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -152,7 +173,14 @@ export function useStudioState() {
     [pages, activePageId]
   );
 
-  const hasApiKey = Boolean(settings.apiKey.trim()) || hasServerKey;
+  const apiKeyPool = useMemo(
+    () => parseApiKeyPool(settings.apiKey, settings.extraApiKeys),
+    [settings.apiKey, settings.extraApiKeys]
+  );
+  const hasApiKey = apiKeyPool.length > 0 || hasServerKey;
+  const apiKeyCount = apiKeyPool.length + (hasServerKey && apiKeyPool.length === 0 ? 1 : 0);
+
+  const abortRef = useRef<AbortController | null>(null);
 
   const pushToast = useCallback(
     (toast: Omit<ToastMessage, 'id'>, autoDismissMs = 5000) => {
@@ -180,7 +208,9 @@ export function useStudioState() {
   }, []);
 
   const patchPage = useCallback((pageId: string, updater: (p: MangaPage) => MangaPage) => {
-    setPages((prev) => prev.map((p) => (p.id === pageId ? updater(p) : p)));
+    const nextPages = pagesRef.current.map((p) => (p.id === pageId ? updater(p) : p));
+    pagesRef.current = nextPages;
+    setPages(nextPages);
   }, []);
 
   // Per-page Undo / Redo helpers
@@ -627,7 +657,37 @@ export function useStudioState() {
     return dataUrlToBase64AndMime(apiDataUrl);
   };
 
-  // === STEP 2A: OCR + Bounding Boxes ===
+  const buildQuotaCtx = useCallback(
+    (s: StudioSettings, signal?: AbortSignal): QuotaExecutionContext => ({
+      apiKeys: parseApiKeyPool(s.apiKey, s.extraApiKeys),
+      hasServerKey: hasServerKeyRef.current,
+      autoWait: s.autoWaitQuota,
+      signal,
+      onCooldownTick: (sec) => {
+        setProgress((prev) => ({
+          ...prev,
+          cooldownSeconds: sec,
+          detail: `⏳ โควต้ารายนาทีเต็มชั่วคราว — รอรีเซ็ตอัตโนมัติใน ${sec} วินาที แล้วทำต่อทันที...`,
+        }));
+      },
+    }),
+    []
+  );
+
+  const cancelPipeline = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+    pushToast({
+      type: 'info',
+      title: 'หยุดการทำงานชั่วคราวแล้ว',
+      message: 'หน้าที่ประมวลผลเสร็จแล้วถูกบันทึกไว้ครบถ้วน สามารถกดทำต่อได้ทันที',
+    });
+  }, [pushToast]);
+
+  // === STEP 2A: OCR + Bounding Boxes (with Quota-Shield & Local Fallback) ===
   const detectPages = useCallback(
     async (targetIds?: string[]) => {
       const targets = targetIds
@@ -636,97 +696,176 @@ export function useStudioState() {
       if (targets.length === 0) return;
 
       const s = settingsRef.current;
-      const liveApi = Boolean(s.apiKey.trim()) || hasServerKeyRef.current;
+      const keyPool = parseApiKeyPool(s.apiKey, s.extraApiKeys);
+      const liveApi = keyPool.length > 0 || hasServerKeyRef.current;
       let successCount = 0;
+      let localFallbackCount = 0;
+      let lastUsedModel: string = s.textModel;
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const quotaCtx = buildQuotaCtx(s, controller.signal);
 
       setProgress({
         active: true,
-        stepLabel: liveApi ? '1/3 กำลังตรวจจับข้อความ OCR ด้วย Gemini...' : '1/3 กำลังตรวจจับข้อความ (โหมดสาธิต)...',
+        stepLabel: liveApi
+          ? '1/3 กำลังตรวจจับข้อความ OCR (Quota-Shield)...'
+          : '1/3 กำลังตรวจจับกรอบบอลลูนแบบ Local (ไม่ใช้โควต้า)...',
         current: 0,
         total: targets.length,
       });
 
-      for (let i = 0; i < targets.length; i++) {
-        const page = targets[i];
-        setProgress((prev) => ({ ...prev, current: i + 1, detail: page.name }));
-        patchPage(page.id, (p) => ({ ...p, status: 'processing', errorMessage: undefined }));
+      try {
+        for (let i = 0; i < targets.length; i++) {
+          if (controller.signal.aborted) break;
+          const page = targets[i];
+          setProgress((prev) => ({
+            ...prev,
+            current: i + 1,
+            detail: page.name,
+            cooldownSeconds: undefined,
+          }));
+          patchPage(page.id, (p) => ({ ...p, status: 'processing', errorMessage: undefined }));
 
-        try {
-          if (!liveApi) {
-            if (page.demoBlocks && page.demoBlocks.length > 0) {
-              await delay(420);
-              const filteredDemo =
-                s.cleaningScope === 'keep_sfx'
-                  ? page.demoBlocks.filter((b) => b.category !== 'sfx')
-                  : page.demoBlocks;
-              const detectedOnly = filteredDemo.map((b) => ({
-                ...cloneBlocks([b])[0],
-                translatedText: '',
-              }));
+          try {
+            if (!liveApi) {
+              if (page.demoBlocks && page.demoBlocks.length > 0) {
+                await delay(420);
+                const filteredDemo =
+                  s.cleaningScope === 'keep_sfx'
+                    ? page.demoBlocks.filter((b) => b.category !== 'sfx')
+                    : page.demoBlocks;
+                const detectedOnly = filteredDemo.map((b) => ({
+                  ...cloneBlocks([b])[0],
+                  translatedText: '',
+                }));
+                patchPage(page.id, (p) => ({
+                  ...p,
+                  blocks: detectedOnly,
+                  hasDetected: true,
+                  status: p.hasTranslated ? 'translated' : p.hasCleaned ? 'cleaned' : 'detected',
+                }));
+                successCount++;
+                continue;
+              }
+              const localRaw = await detectTextRegionsLocally(
+                page.originalUrl,
+                s.readingDirection,
+                s.cleaningScope !== 'keep_sfx'
+              );
+              const textBlocks = localRaw.map((raw) =>
+                rawBlockToTextBlock(raw, page.width, page.height)
+              );
               patchPage(page.id, (p) => ({
                 ...p,
-                blocks: detectedOnly,
+                blocks: textBlocks,
                 hasDetected: true,
-                status: p.hasTranslated ? 'translated' : p.hasCleaned ? 'cleaned' : 'detected',
+                status: p.hasCleaned ? 'cleaned' : 'detected',
+                hasTranslated: false,
               }));
               successCount++;
+              localFallbackCount++;
               continue;
             }
-            throw new Error('กรุณาใส่ Gemini API Key ในแท็บ "ตั้งค่า & ศัพท์" เพื่อดึงข้อความจากภาพที่คุณอัปโหลด');
+
+            const { base64, mimeType } = await getApiImagePayload(page);
+            try {
+              const result = await runDetectTextBlocks(
+                {
+                  imageBase64: base64,
+                  mimeType,
+                  readingDirection: s.readingDirection,
+                  sourceLanguage: s.sourceLanguage,
+                  includeSfx: s.cleaningScope !== 'keep_sfx',
+                  model: s.textModel,
+                },
+                quotaCtx
+              );
+              lastUsedModel = result.usedModel;
+              const textBlocks = result.blocks.map((raw) =>
+                rawBlockToTextBlock(raw, page.width, page.height)
+              );
+              patchPage(page.id, (p) => ({
+                ...p,
+                blocks: textBlocks,
+                hasDetected: true,
+                status: p.hasCleaned ? 'cleaned' : 'detected',
+                hasTranslated: false,
+              }));
+              successCount++;
+            } catch (apiErr) {
+              if (isAbortError(apiErr)) throw apiErr;
+              if (isDailyOrZeroQuotaError(apiErr)) {
+                const localRaw = await detectTextRegionsLocally(
+                  page.originalUrl,
+                  s.readingDirection,
+                  s.cleaningScope !== 'keep_sfx'
+                );
+                if (localRaw.length > 0) {
+                  const textBlocks = localRaw.map((raw) =>
+                    rawBlockToTextBlock(raw, page.width, page.height)
+                  );
+                  patchPage(page.id, (p) => ({
+                    ...p,
+                    blocks: textBlocks,
+                    hasDetected: true,
+                    status: p.hasCleaned ? 'cleaned' : 'detected',
+                    hasTranslated: false,
+                  }));
+                  successCount++;
+                  localFallbackCount++;
+                  continue;
+                }
+              }
+              throw apiErr;
+            }
+          } catch (err) {
+            if (isAbortError(err)) {
+              patchPage(page.id, (p) => ({
+                ...p,
+                status: p.hasTranslated ? 'translated' : p.hasCleaned ? 'cleaned' : p.hasDetected ? 'detected' : 'idle',
+              }));
+              break;
+            }
+            const msg = formatGeminiErrorInThai(err);
+            patchPage(page.id, (p) => ({
+              ...p,
+              status: 'error',
+              errorMessage: msg,
+              failedStep: 'detect',
+            }));
+            pushToast({
+              type: 'error',
+              title: `ดึงข้อความไม่สำเร็จ: ${page.name}`,
+              message: msg,
+              retryAction: { label: 'ลองใหม่', pageId: page.id, step: 'detect' },
+            });
           }
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      }
 
-          const { base64, mimeType } = await getApiImagePayload(page);
-          const result = await runDetectTextBlocks(
-            {
-              imageBase64: base64,
-              mimeType,
-              readingDirection: s.readingDirection,
-              sourceLanguage: s.sourceLanguage,
-              includeSfx: s.cleaningScope !== 'keep_sfx',
-              model: s.textModel,
-            },
-            s.apiKey,
-            hasServerKeyRef.current
-          );
-
-          const textBlocks = result.blocks.map((raw) =>
-            rawBlockToTextBlock(raw, page.width, page.height)
-          );
-          patchPage(page.id, (p) => ({
-            ...p,
-            blocks: textBlocks,
-            hasDetected: true,
-            status: p.hasCleaned ? 'cleaned' : 'detected',
-            hasTranslated: false,
-          }));
-          successCount++;
-        } catch (err) {
-          const msg = formatGeminiErrorInThai(err);
-          patchPage(page.id, (p) => ({
-            ...p,
-            status: 'error',
-            errorMessage: msg,
-            failedStep: 'detect',
-          }));
+      if (successCount > 0 && !controller.signal.aborted) {
+        if (localFallbackCount > 0) {
           pushToast({
-            type: 'error',
-            title: `ดึงข้อความไม่สำเร็จ: ${page.name}`,
-            message: msg,
-            retryAction: { label: 'ลองใหม่', pageId: page.id, step: 'detect' },
+            type: 'warning',
+            title: `ตรวจจับกรอบบอลลูนสำเร็จ ${successCount}/${targets.length} หน้า`,
+            message: liveApi
+              ? `สลับใช้ตัวจับกรอบ Local (0 โควต้า) ${localFallbackCount} หน้าเนื่องจากโควต้ารายวันเต็ม — สามารถพิมพ์แปลและคลีนภาพได้ทันที`
+              : 'ใช้โหมดจับกรอบ Local (0 โควต้า) — ใส่ Gemini API Key ฟรีในตั้งค่าเพื่อใช้ AI อ่านตัวอักษรและแปลไทยอัตโนมัติ',
+          });
+        } else {
+          pushToast({
+            type: 'success',
+            title: `ตรวจจับข้อความสำเร็จ ${successCount}/${targets.length} หน้า`,
+            message: liveApi ? `ใช้โมเดล ${lastUsedModel}` : 'โหมดสาธิต (ใส่ API Key เพื่อใช้ Gemini Live)',
           });
         }
       }
-
-      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
-      if (successCount > 0) {
-        pushToast({
-          type: 'success',
-          title: `ตรวจจับข้อความสำเร็จ ${successCount}/${targets.length} หน้า`,
-          message: liveApi ? `ใช้โมเดล ${s.textModel}` : 'โหมดสาธิต (ใส่ API Key เพื่อใช้ Gemini Live)',
-        });
-      }
     },
-    [patchPage, pushToast]
+    [buildQuotaCtx, patchPage, pushToast]
   );
 
   // === STEP 2B: Image Cleaning (AI Redraw / Local Clean) ===
@@ -865,8 +1004,7 @@ export function useStudioState() {
                 cleaningScope: s.cleaningScope,
                 model: s.imageModel,
               },
-              s.apiKey,
-              hasServerKeyRef.current
+              buildQuotaCtx(s)
             );
             patchPage(page.id, (p) => ({
               ...p,
@@ -938,7 +1076,7 @@ export function useStudioState() {
         });
       }
     },
-    [patchPage, pushToast, updateLayers]
+    [buildQuotaCtx, patchPage, pushToast, updateLayers]
   );
 
   // === Single-Block Re-Clean (Patch / Diffusion) ===
@@ -1046,131 +1184,152 @@ export function useStudioState() {
 
       const s = settingsRef.current;
       const g = glossaryRef.current;
-      const liveApi = Boolean(s.apiKey.trim()) || hasServerKeyRef.current;
+      const keyPool = parseApiKeyPool(s.apiKey, s.extraApiKeys);
+      const liveApi = keyPool.length > 0 || hasServerKeyRef.current;
       const totalBatches = Math.ceil(targets.length / TRANSLATION_BATCH_SIZE);
       let rollingSummary = '';
       let translatedPageCount = 0;
 
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const quotaCtx = buildQuotaCtx(s, controller.signal);
+
       setProgress({
         active: true,
-        stepLabel: liveApi ? '3/3 กำลังแปลบริบทต่อเนื่องเป็นภาษาไทย...' : '3/3 กำลังแปลภาษาไทย (โหมดสาธิต)...',
+        stepLabel: liveApi
+          ? '3/3 กำลังแปลบริบทต่อเนื่องเป็นภาษาไทย (Quota-Shield)...'
+          : '3/3 กำลังแปลภาษาไทย (โหมดสาธิต)...',
         current: 0,
         total: totalBatches,
       });
 
-      for (let bIdx = 0; bIdx < totalBatches; bIdx++) {
-        const batch = targets.slice(
-          bIdx * TRANSLATION_BATCH_SIZE,
-          (bIdx + 1) * TRANSLATION_BATCH_SIZE
-        );
-        setProgress((prev) => ({
-          ...prev,
-          current: bIdx + 1,
-          detail: `ชุดที่ ${bIdx + 1}/${totalBatches} (${batch.length} หน้า)`,
-        }));
-
-        for (const p of batch) {
-          patchPage(p.id, (curr) => ({ ...curr, status: 'processing', errorMessage: undefined }));
-        }
-
-        try {
-          if (!liveApi) {
-            await delay(480);
-            let appliedAny = false;
-            for (const p of batch) {
-              if (p.demoBlocks && p.demoBlocks.length > 0) {
-                appliedAny = true;
-                patchPage(p.id, (curr) => ({
-                  ...curr,
-                  blocks: curr.blocks.map((blk) => {
-                    const demoMatch = p.demoBlocks!.find((d) => d.id === blk.id);
-                    const nextText = demoMatch?.translatedText || blk.translatedText || blk.originalText;
-                    const fitted = autoFitBlockFontSize(blk, nextText);
-                    return {
-                      ...blk,
-                      translatedText: nextText,
-                      style: { ...blk.style, fontSize: fitted },
-                    };
-                  }),
-                  hasTranslated: true,
-                  status: 'translated',
-                }));
-                translatedPageCount++;
-              }
-            }
-            if (!appliedAny) {
-              throw new Error('กรุณาใส่ Gemini API Key เพื่อแปลข้อความจริงของคุณ');
-            }
-            continue;
-          }
-
-          const result = await runTranslatePagesBatch(
-            {
-              pages: batch.map((p) => ({
-                pageId: p.id,
-                pageName: p.name,
-                blocks: p.blocks.map((b) => ({
-                  id: b.id,
-                  category: b.category,
-                  originalText: b.originalText,
-                  isVertical: b.isVertical,
-                })),
-              })),
-              sourceLanguage: s.sourceLanguage,
-              tonePreset: s.tonePreset,
-              glossary: g,
-              rollingSummary,
-              model: s.textModel,
-            },
-            s.apiKey,
-            hasServerKeyRef.current
+      try {
+        for (let bIdx = 0; bIdx < totalBatches; bIdx++) {
+          if (controller.signal.aborted) break;
+          const batch = targets.slice(
+            bIdx * TRANSLATION_BATCH_SIZE,
+            (bIdx + 1) * TRANSLATION_BATCH_SIZE
           );
-
-          rollingSummary = result.rollingSummary || rollingSummary;
+          setProgress((prev) => ({
+            ...prev,
+            current: bIdx + 1,
+            detail: `ชุดที่ ${bIdx + 1}/${totalBatches} (${batch.length} หน้า)`,
+            cooldownSeconds: undefined,
+          }));
 
           for (const p of batch) {
-            const pageRes = result.pages.find((rp) => rp.pageId === p.id);
-            const map = new Map<string, string>(
-              (pageRes?.translations ?? []).map((t) => [t.blockId, t.translatedText])
+            patchPage(p.id, (curr) => ({ ...curr, status: 'processing', errorMessage: undefined }));
+          }
+
+          try {
+            if (!liveApi) {
+              await delay(480);
+              let appliedAny = false;
+              for (const p of batch) {
+                if (p.demoBlocks && p.demoBlocks.length > 0) {
+                  appliedAny = true;
+                  patchPage(p.id, (curr) => ({
+                    ...curr,
+                    blocks: curr.blocks.map((blk) => {
+                      const demoMatch = p.demoBlocks!.find((d) => d.id === blk.id);
+                      const nextText = demoMatch?.translatedText || blk.translatedText || blk.originalText;
+                      const fitted = autoFitBlockFontSize(blk, nextText);
+                      return {
+                        ...blk,
+                        translatedText: nextText,
+                        style: { ...blk.style, fontSize: fitted },
+                      };
+                    }),
+                    hasTranslated: true,
+                    status: 'translated',
+                  }));
+                  translatedPageCount++;
+                }
+              }
+              if (!appliedAny) {
+                throw new Error('กรุณาใส่ Gemini API Key เพื่อแปลข้อความจริงของคุณ');
+              }
+              continue;
+            }
+
+            const result = await runTranslatePagesBatch(
+              {
+                pages: batch.map((p) => ({
+                  pageId: p.id,
+                  pageName: p.name,
+                  blocks: p.blocks.map((b) => ({
+                    id: b.id,
+                    category: b.category,
+                    originalText: b.originalText,
+                    isVertical: b.isVertical,
+                  })),
+                })),
+                sourceLanguage: s.sourceLanguage,
+                tonePreset: s.tonePreset,
+                glossary: g,
+                rollingSummary,
+                model: s.textModel,
+              },
+              quotaCtx
             );
 
-            patchPage(p.id, (curr) => ({
-              ...curr,
-              blocks: curr.blocks.map((blk) => {
-                const nextText = map.get(blk.id) ?? blk.translatedText;
-                const fitted = autoFitBlockFontSize(blk, nextText);
-                return {
-                  ...blk,
-                  translatedText: nextText,
-                  style: { ...blk.style, fontSize: fitted },
-                };
-              }),
-              hasTranslated: true,
-              status: 'translated',
-            }));
-            translatedPageCount++;
+            rollingSummary = result.rollingSummary || rollingSummary;
+
+            for (const p of batch) {
+              const pageRes = result.pages.find((rp) => rp.pageId === p.id);
+              const map = new Map<string, string>(
+                (pageRes?.translations ?? []).map((t) => [t.blockId, t.translatedText])
+              );
+
+              patchPage(p.id, (curr) => ({
+                ...curr,
+                blocks: curr.blocks.map((blk) => {
+                  const nextText = map.get(blk.id) ?? blk.translatedText;
+                  const fitted = autoFitBlockFontSize(blk, nextText);
+                  return {
+                    ...blk,
+                    translatedText: nextText,
+                    style: { ...blk.style, fontSize: fitted },
+                  };
+                }),
+                hasTranslated: true,
+                status: 'translated',
+              }));
+              translatedPageCount++;
+            }
+          } catch (err) {
+            if (isAbortError(err)) {
+              for (const p of batch) {
+                patchPage(p.id, (curr) => ({
+                  ...curr,
+                  status: curr.hasTranslated ? 'translated' : curr.hasCleaned ? 'cleaned' : curr.hasDetected ? 'detected' : 'idle',
+                }));
+              }
+              break;
+            }
+            const msg = formatGeminiErrorInThai(err);
+            for (const p of batch) {
+              patchPage(p.id, (curr) => ({
+                ...curr,
+                status: 'error',
+                errorMessage: msg,
+                failedStep: 'translate',
+              }));
+            }
+            pushToast({
+              type: 'error',
+              title: `แปลภาษาชุดที่ ${bIdx + 1} ไม่สำเร็จ`,
+              message: msg,
+              retryAction: { label: 'ลองใหม่', step: 'translate' },
+            });
           }
-        } catch (err) {
-          const msg = formatGeminiErrorInThai(err);
-          for (const p of batch) {
-            patchPage(p.id, (curr) => ({
-              ...curr,
-              status: 'error',
-              errorMessage: msg,
-              failedStep: 'translate',
-            }));
-          }
-          pushToast({
-            type: 'error',
-            title: `แปลภาษาชุดที่ ${bIdx + 1} ไม่สำเร็จ`,
-            message: msg,
-            retryAction: { label: 'ลองใหม่', step: 'translate' },
-          });
         }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
       }
 
-      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
-      if (translatedPageCount > 0) {
+      if (translatedPageCount > 0 && !controller.signal.aborted) {
         updateLayers({ text: true });
         pushToast({
           type: 'success',
@@ -1179,16 +1338,288 @@ export function useStudioState() {
         });
       }
     },
-    [patchPage, pushToast, updateLayers]
+    [buildQuotaCtx, patchPage, pushToast, updateLayers]
   );
 
-  // Full 1-Click Auto All Pipeline
+  // Full 1-Click Auto All Pipeline (1-Pass OCR+Translate cuts API requests by 50%!)
   const runAutoAll = useCallback(async () => {
-    if (pagesRef.current.length === 0) return;
-    await detectPages();
-    await cleanPages();
-    await translatePages();
-  }, [detectPages, cleanPages, translatePages]);
+    const targets = pagesRef.current;
+    if (targets.length === 0) return;
+
+    const s = settingsRef.current;
+    const g = glossaryRef.current;
+    const keyPool = parseApiKeyPool(s.apiKey, s.extraApiKeys);
+    const liveApi = keyPool.length > 0 || hasServerKeyRef.current;
+
+    if (!liveApi || !s.singlePassAutoAll) {
+      await detectPages();
+      await cleanPages();
+      await translatePages();
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const quotaCtx = buildQuotaCtx(s, controller.signal);
+    let rollingSummary = '';
+    let completedCount = 0;
+
+    setProgress({
+      active: true,
+      stepLabel: 'โหมดประหยัดโควต้า 2x: ดึงข้อความ + แปลไทย + คลีนภาพ...',
+      current: 0,
+      total: targets.length,
+    });
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (controller.signal.aborted) break;
+        const page = pagesRef.current.find((p) => p.id === targets[i].id) ?? targets[i];
+        setProgress((prev) => ({
+          ...prev,
+          current: i + 1,
+          detail: page.name,
+          cooldownSeconds: undefined,
+        }));
+        patchPage(page.id, (p) => ({ ...p, status: 'processing', errorMessage: undefined }));
+
+        try {
+          let workingPage = page;
+
+          // Step A: 1-Pass OCR + Thai translation (skips already translated pages!)
+          if (!(workingPage.hasDetected && workingPage.hasTranslated && workingPage.blocks.length > 0)) {
+            if (!workingPage.hasDetected) {
+              const { base64, mimeType } = await getApiImagePayload(workingPage);
+              try {
+                const res = await runDetectAndTranslatePage(
+                  {
+                    imageBase64: base64,
+                    mimeType,
+                    readingDirection: s.readingDirection,
+                    sourceLanguage: s.sourceLanguage,
+                    tonePreset: s.tonePreset,
+                    glossary: g,
+                    rollingSummary,
+                    includeSfx: s.cleaningScope !== 'keep_sfx',
+                    model: s.textModel,
+                  },
+                  quotaCtx
+                );
+                rollingSummary = res.rollingSummary || rollingSummary;
+
+                const nextBlocks = res.blocks.map((raw) => {
+                  const baseBlock = rawBlockToTextBlock(raw, workingPage.width, workingPage.height);
+                  const text = raw.translatedText || '';
+                  const fitted = text ? autoFitBlockFontSize(baseBlock, text) : baseBlock.style.fontSize;
+                  return {
+                    ...baseBlock,
+                    translatedText: text,
+                    style: { ...baseBlock.style, fontSize: fitted },
+                  };
+                });
+
+                workingPage = {
+                  ...workingPage,
+                  blocks: nextBlocks,
+                  hasDetected: true,
+                  hasTranslated: true,
+                  status: 'translated',
+                };
+                patchPage(page.id, (p) => ({
+                  ...p,
+                  blocks: nextBlocks,
+                  hasDetected: true,
+                  hasTranslated: true,
+                  status: p.hasCleaned ? 'translated' : 'processing',
+                }));
+                updateLayers({ text: true });
+              } catch (apiErr) {
+                if (isAbortError(apiErr)) throw apiErr;
+                if (isDailyOrZeroQuotaError(apiErr)) {
+                  const localRaw = await detectTextRegionsLocally(
+                    workingPage.originalUrl,
+                    s.readingDirection,
+                    s.cleaningScope !== 'keep_sfx'
+                  );
+                  const nextBlocks = localRaw.map((raw) =>
+                    rawBlockToTextBlock(raw, workingPage.width, workingPage.height)
+                  );
+                  workingPage = {
+                    ...workingPage,
+                    blocks: nextBlocks,
+                    hasDetected: true,
+                    hasTranslated: false,
+                    status: 'detected',
+                  };
+                  patchPage(page.id, (p) => ({
+                    ...p,
+                    blocks: nextBlocks,
+                    hasDetected: true,
+                    hasTranslated: false,
+                  }));
+                } else {
+                  throw apiErr;
+                }
+              }
+            } else if (workingPage.blocks.length > 0) {
+              // Already detected, just translate
+              const trRes = await runTranslatePagesBatch(
+                {
+                  pages: [
+                    {
+                      pageId: workingPage.id,
+                      pageName: workingPage.name,
+                      blocks: workingPage.blocks.map((b) => ({
+                        id: b.id,
+                        category: b.category,
+                        originalText: b.originalText,
+                        isVertical: b.isVertical,
+                      })),
+                    },
+                  ],
+                  sourceLanguage: s.sourceLanguage,
+                  tonePreset: s.tonePreset,
+                  glossary: g,
+                  rollingSummary,
+                  model: s.textModel,
+                },
+                quotaCtx
+              );
+              rollingSummary = trRes.rollingSummary || rollingSummary;
+              const pageRes = trRes.pages.find((rp) => rp.pageId === workingPage.id);
+              const map = new Map<string, string>(
+                (pageRes?.translations ?? []).map((t) => [t.blockId, t.translatedText])
+              );
+              const nextBlocks = workingPage.blocks.map((blk) => {
+                const nextText = map.get(blk.id) ?? blk.translatedText;
+                const fitted = autoFitBlockFontSize(blk, nextText);
+                return {
+                  ...blk,
+                  translatedText: nextText,
+                  style: { ...blk.style, fontSize: fitted },
+                };
+              });
+              workingPage = {
+                ...workingPage,
+                blocks: nextBlocks,
+                hasTranslated: true,
+                status: 'translated',
+              };
+              patchPage(page.id, (p) => ({
+                ...p,
+                blocks: nextBlocks,
+                hasTranslated: true,
+              }));
+              updateLayers({ text: true });
+            }
+          }
+
+          // Step B: Clean image immediately (Local 0-quota by default, or AI with instant Local fallback)
+          if (!workingPage.hasCleaned && workingPage.blocks.length > 0) {
+            if (s.cleaningMode === 'ai') {
+              try {
+                const { base64, mimeType } = await getApiImagePayload(workingPage);
+                const cleanRes = await runCleanPageWithAI(
+                  {
+                    imageBase64: base64,
+                    mimeType,
+                    cleaningScope: s.cleaningScope,
+                    model: s.imageModel,
+                  },
+                  buildQuotaCtx(s, controller.signal)
+                );
+                patchPage(page.id, (p) => ({
+                  ...p,
+                  cleanedUrl: cleanRes.imageDataUrl,
+                  cleanedMode: 'ai',
+                  hasCleaned: true,
+                  status: p.hasTranslated ? 'translated' : 'cleaned',
+                }));
+              } catch (aiErr) {
+                if (isAbortError(aiErr)) throw aiErr;
+                const cleanedUrl = await cleanPageLocally(
+                  workingPage.originalUrl,
+                  workingPage.blocks,
+                  s.cleaningScope
+                );
+                patchPage(page.id, (p) => ({
+                  ...p,
+                  cleanedUrl,
+                  cleanedMode: 'local',
+                  hasCleaned: true,
+                  status: p.hasTranslated ? 'translated' : 'cleaned',
+                }));
+              }
+            } else {
+              const cleanedUrl = await cleanPageLocally(
+                workingPage.originalUrl,
+                workingPage.blocks,
+                s.cleaningScope,
+                {
+                  onBlockProgress: (bCur, bTotal, isFloating) => {
+                    setProgress((prev) => ({
+                      ...prev,
+                      detail: `${workingPage.name} • คลีนกล่อง ${bCur}/${bTotal} (${
+                        isFloating ? 'Patch' : 'Bubble'
+                      })`,
+                    }));
+                  },
+                }
+              );
+              patchPage(page.id, (p) => ({
+                ...p,
+                cleanedUrl,
+                cleanedMode: 'local',
+                hasCleaned: true,
+                status: p.hasTranslated ? 'translated' : 'cleaned',
+              }));
+            }
+            updateLayers({ cleaned: true });
+          } else {
+            patchPage(page.id, (p) => ({
+              ...p,
+              status: p.hasTranslated ? 'translated' : p.hasCleaned ? 'cleaned' : 'detected',
+            }));
+          }
+
+          completedCount++;
+        } catch (err) {
+          if (isAbortError(err)) {
+            patchPage(page.id, (p) => ({
+              ...p,
+              status: p.hasTranslated ? 'translated' : p.hasCleaned ? 'cleaned' : p.hasDetected ? 'detected' : 'idle',
+            }));
+            break;
+          }
+          const msg = formatGeminiErrorInThai(err);
+          patchPage(page.id, (p) => ({
+            ...p,
+            status: 'error',
+            errorMessage: msg,
+            failedStep: 'detect',
+          }));
+          pushToast({
+            type: 'error',
+            title: `แปลอัตโนมัติไม่สำเร็จ: ${page.name}`,
+            message: msg,
+            retryAction: { label: 'ลองใหม่', pageId: page.id, step: 'detect' },
+          });
+        }
+      }
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+    }
+
+    if (completedCount > 0 && !controller.signal.aborted) {
+      updateLayers({ cleaned: true, text: true });
+      pushToast({
+        type: 'success',
+        title: `แปลครบจบในคลิกเดียวสำเร็จ ${completedCount}/${targets.length} หน้า`,
+        message: 'ใช้โหมดประหยัดโควต้า 2 เท่า + คลีนภาพ Local ไม่เสียโควต้าภาพ',
+      });
+    }
+  }, [buildQuotaCtx, cleanPages, detectPages, patchPage, pushToast, translatePages, updateLayers]);
 
   const retryFailedPage = useCallback(
     async (page: MangaPage) => {
@@ -1426,11 +1857,13 @@ export function useStudioState() {
     glossary,
     hasServerKey,
     hasApiKey,
+    apiKeyCount,
     layers,
     progress,
     toasts,
     canUndo,
     canRedo,
+    cancelPipeline,
     setRightTab,
     setSelectedBlockId,
     selectPage,
