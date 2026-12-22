@@ -1,5 +1,10 @@
 import JSZip from 'jszip';
-import type { CleaningScope, MangaPage, TextBlock } from '../types/studio';
+import type { CleaningScope, HealingBrushMode, MangaPage, TextBlock } from '../types/studio';
+import {
+  applyHealingBrushOnCanvas,
+  classifyFloatingBlock,
+  cleanFloatingBlockOnCanvas,
+} from './floatingTextInpaint';
 import { renderPdfFileToEntries } from './pdfImport';
 
 const SUPPORTED_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
@@ -450,14 +455,67 @@ function sampleBubbleBgColor(
   }
 }
 
+export interface LocalCleanCallbacks {
+  onBlockProgress?: (current: number, total: number, isFloating: boolean) => void;
+  onClassify?: (blockId: string, hasBubble: boolean, hasOutline: boolean) => void;
+}
+
+function paintBubblePatch(
+  ctx: CanvasRenderingContext2D,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number,
+  w: number,
+  h: number,
+  color: string,
+  category: TextBlock['category']
+): void {
+  const padX = Math.max(4, Math.min(12, bw * 0.06));
+  const padY = Math.max(4, Math.min(12, bh * 0.06));
+  const rx = Math.max(0, bx - padX);
+  const ry = Math.max(0, by - padY);
+  const rw = Math.min(w - rx, bw + padX * 2);
+  const rh = Math.min(h - ry, bh + padY * 2);
+  const radius =
+    Math.min(rw, rh) * (category === 'dialogue' || category === 'thought' ? 0.35 : 0.16);
+
+  // Subtle feathered outer blend
+  ctx.save();
+  ctx.filter = 'blur(3.5px)';
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.roundRect(rx, ry, rw, rh, radius);
+  ctx.fill();
+  ctx.restore();
+
+  // Solid crisp core so original letters are completely obscured
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.roundRect(
+    rx + 2,
+    ry + 2,
+    Math.max(2, rw - 4),
+    Math.max(2, rh - 4),
+    Math.max(2, radius - 2)
+  );
+  ctx.fill();
+  ctx.restore();
+}
+
 /**
- * Zero-cost instant local fallback cleaner: fills detected box_2d regions with sampled
- * background color + soft feathered edge mask on a full-resolution offscreen canvas.
+ * Zero-cost 100% local client-side cleaner:
+ * - Speech bubbles (hasBubble === true): fast sampled local background + soft feathering.
+ * - Floating text over artwork/screentones (hasBubble === false): tight glyph + halo
+ *   segmentation and priority-guided exemplar patch inpainting (Criminisi-lite).
+ * Yields between blocks so the UI remains responsive.
  */
 export async function cleanPageLocally(
   originalUrl: string,
   blocks: TextBlock[],
-  cleaningScope: CleaningScope = 'all'
+  cleaningScope: CleaningScope = 'all',
+  callbacks?: LocalCleanCallbacks
 ): Promise<string> {
   const img = await loadImageElement(originalUrl);
   const w = img.naturalWidth;
@@ -474,53 +532,157 @@ export async function cleanPageLocally(
   const targetBlocks =
     cleaningScope === 'keep_sfx' ? blocks.filter((b) => b.category !== 'sfx') : blocks;
 
-  // Sample colors before painting anything
-  const samples = targetBlocks.map((block) => {
+  // Classify & sample bubble colors before modifying pixels
+  const prepared = targetBlocks.map((block) => {
     const [ymin, xmin, ymax, xmax] = block.box_2d;
     const bx = (xmin / 1000) * w;
     const by = (ymin / 1000) * h;
     const bw = Math.max(12, ((xmax - xmin) / 1000) * w);
     const bh = Math.max(12, ((ymax - ymin) / 1000) * h);
-    const color = sampleBubbleBgColor(
-      ctx,
-      bx,
-      by,
-      bw,
-      bh,
-      w,
-      h,
-      block.bgColor || '#FFFFFF'
-    );
-    return { block, bx, by, bw, bh, color };
+
+    let hasBubble = block.hasBubble;
+    let hasOutline = block.hasOutline;
+
+    if (typeof hasBubble !== 'boolean') {
+      const cls = classifyFloatingBlock(ctx, { x: bx, y: by, width: bw, height: bh }, w, h);
+      hasBubble = block.category === 'sfx' ? false : cls.hasBubble;
+      hasOutline = typeof hasOutline === 'boolean' ? hasOutline : cls.hasOutline;
+      callbacks?.onClassify?.(block.id, hasBubble, hasOutline);
+    }
+
+    const color = hasBubble
+      ? sampleBubbleBgColor(ctx, bx, by, bw, bh, w, h, block.bgColor || '#FFFFFF')
+      : block.bgColor || '#FFFFFF';
+
+    return { block, bx, by, bw, bh, color, hasBubble, hasOutline: Boolean(hasOutline) };
   });
 
-  // Paint feathered rounded patches over each detected text region
-  for (const s of samples) {
-    const padX = Math.max(4, Math.min(12, s.bw * 0.06));
-    const padY = Math.max(4, Math.min(12, s.bh * 0.06));
-    const rx = Math.max(0, s.bx - padX);
-    const ry = Math.max(0, s.by - padY);
-    const rw = Math.min(w - rx, s.bw + padX * 2);
-    const rh = Math.min(h - ry, s.bh + padY * 2);
-    const radius = Math.min(rw, rh) * (s.block.category === 'dialogue' || s.block.category === 'thought' ? 0.35 : 0.16);
+  // Process each block with a non-blocking yield between blocks
+  for (let i = 0; i < prepared.length; i++) {
+    const item = prepared[i];
+    const isFloating = !item.hasBubble;
+    callbacks?.onBlockProgress?.(i + 1, prepared.length, isFloating);
 
-    // Subtle feathered outer blend
-    ctx.save();
-    ctx.filter = 'blur(3.5px)';
-    ctx.fillStyle = s.color;
-    ctx.beginPath();
-    ctx.roundRect(rx, ry, rw, rh, radius);
-    ctx.fill();
-    ctx.restore();
+    if (isFloating) {
+      cleanFloatingBlockOnCanvas(
+        ctx,
+        {
+          box_2d: item.block.box_2d,
+          textColor: item.block.textColor,
+          hasOutline: item.hasOutline,
+          haloExpand: item.block.haloExpand,
+        },
+        w,
+        h,
+        'patch'
+      );
+    } else {
+      paintBubblePatch(
+        ctx,
+        item.bx,
+        item.by,
+        item.bw,
+        item.bh,
+        w,
+        h,
+        item.color,
+        item.block.category
+      );
+    }
 
-    // Solid crisp core so original letters are completely obscured
-    ctx.save();
-    ctx.fillStyle = s.color;
-    ctx.beginPath();
-    ctx.roundRect(rx + 2, ry + 2, Math.max(2, rw - 4), Math.max(2, rh - 4), Math.max(2, radius - 2));
-    ctx.fill();
-    ctx.restore();
+    // Yield to browser event loop between blocks so UI stays smooth
+    if (i < prepared.length - 1) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
   }
 
+  return canvas.toDataURL('image/png');
+}
+
+/**
+ * Re-cleans ONLY a single block from original source pixels onto the current cleaned image,
+ * allowing instant fine-tuning of floating text (Patch vs Diffusion & Halo Expand 0-6px).
+ */
+export async function recleanSingleBlockLocally(
+  originalUrl: string,
+  currentCleanedUrl: string | undefined,
+  block: TextBlock,
+  modeOverride?: 'patch' | 'diffusion'
+): Promise<string> {
+  const [origImg, baseImg] = await Promise.all([
+    loadImageElement(originalUrl),
+    currentCleanedUrl ? loadImageElement(currentCleanedUrl) : Promise.resolve(null),
+  ]);
+  const w = origImg.naturalWidth;
+  const h = origImg.naturalHeight;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return currentCleanedUrl || originalUrl;
+
+  // Draw existing cleaned page as base (or original if not yet cleaned)
+  ctx.drawImage(baseImg ?? origImg, 0, 0, w, h);
+
+  const [ymin, xmin, ymax, xmax] = block.box_2d;
+  const bx = (xmin / 1000) * w;
+  const by = (ymin / 1000) * h;
+  const bw = Math.max(12, ((xmax - xmin) / 1000) * w);
+  const bh = Math.max(12, ((ymax - ymin) / 1000) * h);
+
+  // Restore original pixels inside the block's immediate box so re-cleaning starts fresh
+  const padRestore = 8;
+  const rx = Math.max(0, Math.floor(bx - padRestore));
+  const ry = Math.max(0, Math.floor(by - padRestore));
+  const rw = Math.min(w - rx, Math.ceil(bw + padRestore * 2));
+  const rh = Math.min(h - ry, Math.ceil(bh + padRestore * 2));
+  ctx.drawImage(origImg, rx, ry, rw, rh, rx, ry, rw, rh);
+
+  const isFloating = block.hasBubble === false;
+  const effectiveMode = modeOverride ?? (isFloating ? 'patch' : 'diffusion');
+
+  if (isFloating || effectiveMode === 'patch') {
+    cleanFloatingBlockOnCanvas(
+      ctx,
+      {
+        box_2d: block.box_2d,
+        textColor: block.textColor,
+        hasOutline: block.hasOutline,
+        haloExpand: block.haloExpand,
+      },
+      w,
+      h,
+      effectiveMode
+    );
+  } else {
+    const color = sampleBubbleBgColor(ctx, bx, by, bw, bh, w, h, block.bgColor || '#FFFFFF');
+    paintBubblePatch(ctx, bx, by, bw, bh, w, h, color, block.category);
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
+/**
+ * Applies a manual Magic Healing Brush stroke in Diffusion or Content-Aware Patch mode.
+ */
+export async function applyHealingBrushStroke(
+  baseImageUrl: string,
+  points: { x: number; y: number }[],
+  brushSize: number,
+  mode: HealingBrushMode
+): Promise<string> {
+  const img = await loadImageElement(baseImageUrl);
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return baseImageUrl;
+
+  ctx.drawImage(img, 0, 0, w, h);
+  applyHealingBrushOnCanvas(ctx, points, brushSize, mode, w, h);
   return canvas.toDataURL('image/png');
 }

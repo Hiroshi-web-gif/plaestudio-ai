@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BlockStyle,
   GlossaryEntry,
+  HealingBrushMode,
   LayerVisibility,
   MangaPage,
   PipelineProgress,
@@ -27,15 +28,22 @@ import {
   exportStitchedManhwaPng,
 } from '../utils/exporter';
 import {
+  applyHealingBrushStroke,
   cleanPageLocally,
   createApiImagePayload,
   dataUrlToBase64AndMime,
   ingestFilesAndZips,
   loadImageElement,
+  recleanSingleBlockLocally,
   sliceExistingPage,
 } from '../utils/imageProcessing';
 import { createSampleMangaPage, createSampleManhwaPages } from '../utils/sampleGenerator';
-import { autoFitBlockFontSize, buildDefaultBlockStyle, rawBlockToTextBlock } from '../utils/thaiTypography';
+import {
+  autoFitBlockFontSize,
+  buildDefaultBlockStyle,
+  isDarkColor,
+  rawBlockToTextBlock,
+} from '../utils/thaiTypography';
 
 const SETTINGS_STORAGE_KEY = 'plaestudio_settings_v1';
 const GLOSSARY_STORAGE_KEY = 'plaestudio_glossary_v1';
@@ -430,7 +438,20 @@ export function useStudioState() {
       if (commitHistory) commitHistorySnapshot(activePageId);
       patchPage(activePageId, (p) => ({
         ...p,
-        blocks: p.blocks.map((b) => (b.id === blockId ? { ...b, ...patch } : b)),
+        blocks: p.blocks.map((b) => {
+          if (b.id !== blockId) return b;
+          const next: TextBlock = { ...b, ...patch };
+          // Auto-enable readable stroke when switched to floating text without bubble
+          if (patch.hasBubble === false && b.hasBubble !== false && next.style.strokeWidth === 0) {
+            const darkText = isDarkColor(next.style.color || '#111111');
+            next.style = {
+              ...next.style,
+              strokeWidth: 3.5,
+              strokeColor: darkText ? '#FFFFFF' : '#000000',
+            };
+          }
+          return next;
+        }),
       }));
     },
     [activePageId, commitHistorySnapshot, patchPage]
@@ -745,13 +766,50 @@ export function useStudioState() {
             if (page.blocks.length === 0) {
               throw new Error('กรุณากด "1. ดึงข้อความ" ก่อนใช้โหมดคลีนไว Local Clean');
             }
+            const classifiedMap = new Map<string, { hasBubble: boolean; hasOutline: boolean }>();
             const cleanedUrl = await cleanPageLocally(
               page.originalUrl,
               page.blocks,
-              s.cleaningScope
+              s.cleaningScope,
+              {
+                onBlockProgress: (bCur, bTotal, isFloating) => {
+                  setProgress((prev) => ({
+                    ...prev,
+                    detail: `${page.name} • กล่อง ${bCur}/${bTotal} (${
+                      isFloating ? 'Patch Inpaint' : 'Bubble Fill'
+                    })`,
+                  }));
+                },
+                onClassify: (blockId, hasBubble, hasOutline) => {
+                  classifiedMap.set(blockId, { hasBubble, hasOutline });
+                },
+              }
             );
             patchPage(page.id, (p) => ({
               ...p,
+              blocks:
+                classifiedMap.size > 0
+                  ? p.blocks.map((b) => {
+                      const c = classifiedMap.get(b.id);
+                      if (!c) return b;
+                      const nextStyle =
+                        !c.hasBubble && b.style.strokeWidth === 0
+                          ? {
+                              ...b.style,
+                              strokeWidth: 3.5,
+                              strokeColor: isDarkColor(b.style.color || '#111111')
+                                ? '#FFFFFF'
+                                : '#000000',
+                            }
+                          : b.style;
+                      return {
+                        ...b,
+                        hasBubble: c.hasBubble,
+                        hasOutline: c.hasOutline,
+                        style: nextStyle,
+                      };
+                    })
+                  : p.blocks,
               cleanedUrl,
               cleanedMode: 'local',
               hasCleaned: true,
@@ -881,6 +939,91 @@ export function useStudioState() {
       }
     },
     [patchPage, pushToast, updateLayers]
+  );
+
+  // === Single-Block Re-Clean (Patch / Diffusion) ===
+  const recleanSingleBlock = useCallback(
+    async (blockId: string, modeOverride?: 'patch' | 'diffusion') => {
+      if (!activePageId) return;
+      const page = pagesRef.current.find((p) => p.id === activePageId);
+      const block = page?.blocks.find((b) => b.id === blockId);
+      if (!page || !block) return;
+
+      const modeLabel =
+        (modeOverride ?? (block.hasBubble === false ? 'patch' : 'diffusion')) === 'patch'
+          ? 'Content-Aware Patch'
+          : 'Diffusion';
+
+      setProgress({
+        active: true,
+        stepLabel: `กำลังคลีนเฉพาะกล่อง (${modeLabel})...`,
+        current: 1,
+        total: 1,
+        detail: page.name,
+      });
+
+      try {
+        await new Promise((r) => setTimeout(r, 0));
+        const cleanedUrl = await recleanSingleBlockLocally(
+          page.originalUrl,
+          page.cleanedUrl,
+          block,
+          modeOverride
+        );
+        patchPage(page.id, (p) => ({
+          ...p,
+          cleanedUrl,
+          cleanedMode: 'local',
+          hasCleaned: true,
+          status: p.hasTranslated ? 'translated' : 'cleaned',
+        }));
+        updateLayers({ cleaned: true });
+        pushToast({
+          type: 'success',
+          title: `คลีนกล่องข้อความใหม่สำเร็จ (${modeLabel})`,
+          message: `Halo Expand: ${block.haloExpand ?? (block.hasOutline ? 3 : 2)}px`,
+        });
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'คลีนเฉพาะกล่องไม่สำเร็จ',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      }
+    },
+    [activePageId, patchPage, pushToast, updateLayers]
+  );
+
+  // === Manual Magic Healing Brush Stroke (Diffusion / Content-Aware Patch) ===
+  const applyHealingBrush = useCallback(
+    async (points: { x: number; y: number }[], brushSize: number, mode: HealingBrushMode) => {
+      if (!activePageId || points.length === 0) return;
+      const page = pagesRef.current.find((p) => p.id === activePageId);
+      if (!page) return;
+
+      const baseUrl = page.cleanedUrl || page.originalUrl;
+      try {
+        await new Promise((r) => setTimeout(r, 0));
+        const cleanedUrl = await applyHealingBrushStroke(baseUrl, points, brushSize, mode);
+        patchPage(page.id, (p) => ({
+          ...p,
+          cleanedUrl,
+          cleanedMode: p.cleanedMode ?? 'local',
+          hasCleaned: true,
+          status: p.hasTranslated ? 'translated' : 'cleaned',
+        }));
+        updateLayers({ cleaned: true });
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'ซ่อมภาพด้วยแปรงไม่สำเร็จ',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [activePageId, patchPage, pushToast, updateLayers]
   );
 
   // === STEP 3: Context-Aware Batch Translation ===
@@ -1315,6 +1458,8 @@ export function useStudioState() {
     deleteGlossaryEntry,
     detectPages,
     cleanPages,
+    recleanSingleBlock,
+    applyHealingBrush,
     translatePages,
     runAutoAll,
     retryFailedPage,

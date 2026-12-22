@@ -8,6 +8,7 @@ import {
   Layers,
   Maximize2,
   MousePointer2,
+  Paintbrush,
   Pencil,
   Plus,
   RotateCw,
@@ -27,6 +28,7 @@ import type {
   CleaningMode,
   CleaningScope,
   CompareMode,
+  HealingBrushMode,
   LayerVisibility,
   MangaPage,
   TextBlock,
@@ -60,18 +62,24 @@ interface CanvasWorkspaceProps {
   onDetectCurrentPage: () => void;
   onCleanCurrentPage: () => void;
   onTranslateCurrentPage: () => void;
+  onApplyHealingBrush: (
+    points: { x: number; y: number }[],
+    brushSize: number,
+    mode: HealingBrushMode
+  ) => void;
 }
 
 type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 interface InteractionState {
-  kind: 'move' | 'resize' | 'rotate' | 'pan' | 'split';
+  kind: 'move' | 'resize' | 'rotate' | 'pan' | 'split' | 'brush';
   blockId?: string;
   handle?: ResizeHandle;
   startClientX: number;
   startClientY: number;
   startBlock?: { x: number; y: number; width: number; height: number; rotation: number };
   startPan?: { x: number; y: number };
+  brushPoints?: { x: number; y: number }[];
   hasMoved: boolean;
 }
 
@@ -100,6 +108,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onDetectCurrentPage,
   onCleanCurrentPage,
   onTranslateCurrentPage,
+  onApplyHealingBrush,
 }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -110,6 +119,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [spacePressed, setSpacePressed] = useState(false);
   const [panToolActive, setPanToolActive] = useState(false);
+  const [brushToolActive, setBrushToolActive] = useState(false);
+  const [brushMode, setBrushMode] = useState<HealingBrushMode>('patch');
+  const [brushSize, setBrushSize] = useState<number>(28);
+  const [brushPreviewPoints, setBrushPreviewPoints] = useState<{ x: number; y: number }[]>([]);
   const [forceOriginal, setForceOriginal] = useState(false);
   const [compareMode, setCompareMode] = useState<CompareMode>('normal');
   const [splitRatio, setSplitRatio] = useState(0.5);
@@ -288,6 +301,18 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         return;
       }
 
+      if (state.kind === 'brush' && canvasRef.current && state.brushPoints) {
+        const rect = canvasRef.current.getBoundingClientRect();
+        const ix = Math.max(0, Math.min(page.width, (e.clientX - rect.left) / zoom));
+        const iy = Math.max(0, Math.min(page.height, (e.clientY - rect.top) / zoom));
+        const last = state.brushPoints[state.brushPoints.length - 1];
+        if (!last || Math.hypot(ix - last.x, iy - last.y) >= 2) {
+          state.brushPoints.push({ x: ix, y: iy });
+          setBrushPreviewPoints([...state.brushPoints]);
+        }
+        return;
+      }
+
       if (state.kind === 'split' && canvasRef.current) {
         const rect = canvasRef.current.getBoundingClientRect();
         const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
@@ -369,7 +394,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     };
 
     const onPointerUp = () => {
+      const state = interactionRef.current;
       interactionRef.current = null;
+      if (state?.kind === 'brush' && state.brushPoints && state.brushPoints.length > 0) {
+        const pts = [...state.brushPoints];
+        setBrushPreviewPoints([]);
+        onApplyHealingBrush(pts, brushSize, brushMode);
+      }
     };
 
     window.addEventListener('pointermove', onPointerMove);
@@ -378,7 +409,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
     };
-  }, [page, zoom, onUpdateBlock, onCommitHistorySnapshot]);
+  }, [page, zoom, brushSize, brushMode, onUpdateBlock, onCommitHistorySnapshot, onApplyHealingBrush]);
 
   // Ctrl/Cmd + Mouse Wheel zoom
   const handleWheel = (e: React.WheelEvent) => {
@@ -673,6 +704,22 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               startPan: { ...pan },
               hasMoved: false,
             };
+          } else if (brushToolActive && canvasRef.current && e.button === 0) {
+            const rect = canvasRef.current.getBoundingClientRect();
+            const ix = (e.clientX - rect.left) / zoom;
+            const iy = (e.clientY - rect.top) / zoom;
+            if (ix >= 0 && ix <= page.width && iy >= 0 && iy <= page.height) {
+              e.preventDefault();
+              const startPt = { x: ix, y: iy };
+              interactionRef.current = {
+                kind: 'brush',
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                brushPoints: [startPt],
+                hasMoved: true,
+              };
+              setBrushPreviewPoints([startPt]);
+            }
           } else if (e.target === e.currentTarget || e.target === canvasRef.current) {
             onSelectBlock(null);
             setEditingBlockId(null);
@@ -691,12 +738,41 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         >
           <canvas
             ref={canvasRef}
-            className="block w-full h-full select-none"
+            className={`block w-full h-full select-none ${brushToolActive ? 'cursor-crosshair' : ''}`}
             style={{ width: `${scaledW}px`, height: `${scaledH}px` }}
           />
 
+          {/* Live Magic Healing Brush stroke preview */}
+          {brushPreviewPoints.length > 0 && (
+            <svg
+              className="absolute inset-0 w-full h-full pointer-events-none z-30"
+              viewBox={`0 0 ${page.width} ${page.height}`}
+            >
+              {brushPreviewPoints.length === 1 ? (
+                <circle
+                  cx={brushPreviewPoints[0].x}
+                  cy={brushPreviewPoints[0].y}
+                  r={brushSize / 2}
+                  fill={brushMode === 'patch' ? 'rgba(139, 92, 246, 0.45)' : 'rgba(56, 189, 248, 0.45)'}
+                  stroke={brushMode === 'patch' ? '#c4b5fd' : '#7dd3fc'}
+                  strokeWidth={2}
+                />
+              ) : (
+                <polyline
+                  points={brushPreviewPoints.map((p) => `${p.x},${p.y}`).join(' ')}
+                  fill="none"
+                  stroke={brushMode === 'patch' ? 'rgba(139, 92, 246, 0.55)' : 'rgba(56, 189, 248, 0.55)'}
+                  strokeWidth={brushSize}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+            </svg>
+          )}
+
           {/* Interactive Overlay for Text Boxes */}
           {!forceOriginal &&
+            !brushToolActive &&
             page.blocks.map((block) => {
               const isSelected = block.id === selectedBlockId;
               const isEditing = block.id === editingBlockId;
@@ -912,14 +988,65 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           )}
         </div>
 
+        {/* Dual-Mode Magic Healing Brush Sub-Toolbar */}
+        {brushToolActive && (
+          <div className="absolute bottom-14 sm:bottom-16 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#181B24]/95 border border-violet-500/45 backdrop-blur-xl shadow-2xl select-none max-w-[calc(100%-12px)]">
+            <div className="flex items-center bg-[#0F1117] border border-[#2A3042] rounded-lg p-0.5">
+              <button
+                id="btn-brush-diffusion"
+                onClick={() => setBrushMode('diffusion')}
+                className={`h-6.5 px-2 rounded-md text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  brushMode === 'diffusion'
+                    ? 'bg-sky-600 text-white'
+                    : 'text-[#94A0B8] hover:text-white'
+                }`}
+                title="เกลี่ยสีเรียบ เหมาะกับบอลลูนและพื้นหลังไล่สี"
+              >
+                เกลี่ยสีเรียบ (Diffusion)
+              </button>
+              <button
+                id="btn-brush-patch"
+                onClick={() => setBrushMode('patch')}
+                className={`h-6.5 px-2 rounded-md text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  brushMode === 'patch'
+                    ? 'bg-violet-600 text-white'
+                    : 'text-[#94A0B8] hover:text-white'
+                }`}
+                title="ซ่อมลายสกรีนโทน/เส้นสปีด/ฉากหลังด้วย Exemplar Patch Inpainting"
+              >
+                ซ่อมลายฉากหลัง (Content-Aware Patch)
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5 px-1">
+              <span className="text-[10px] text-[#94A0B8] whitespace-nowrap">ขนาดแปรง</span>
+              <input
+                id="slider-brush-size"
+                type="range"
+                min={12}
+                max={64}
+                step={2}
+                value={brushSize}
+                onChange={(e) => setBrushSize(Number(e.target.value))}
+                className="w-20 studio-slider"
+              />
+              <span className="text-[10px] font-semibold text-white tabular-nums w-7 text-right">
+                {brushSize}px
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Floating Bottom Toolbar */}
         <div className="absolute bottom-2 sm:bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-1 px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-xl sm:rounded-2xl bg-[#181B24]/92 border border-[#323A52] backdrop-blur-xl shadow-2xl select-none max-w-[calc(100%-12px)] sm:max-w-[calc(100%-24px)]">
-          {/* Select / Pan tool */}
+          {/* Select / Pan / Magic Healing Brush tool */}
           <div className="flex items-center bg-[#0F1117] border border-[#2A3042] rounded-lg p-0.5 shrink-0">
             <button
-              onClick={() => setPanToolActive(false)}
+              onClick={() => {
+                setPanToolActive(false);
+                setBrushToolActive(false);
+              }}
               className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
-                !panToolActive
+                !panToolActive && !brushToolActive
                   ? 'bg-indigo-600 text-white'
                   : 'text-[#94A0B8] hover:text-white'
               }`}
@@ -928,15 +1055,33 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               <MousePointer2 className="w-3.5 h-3.5" />
             </button>
             <button
-              onClick={() => setPanToolActive(true)}
+              onClick={() => {
+                setPanToolActive(true);
+                setBrushToolActive(false);
+              }}
               className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
-                panToolActive
+                panToolActive && !brushToolActive
                   ? 'bg-indigo-600 text-white'
                   : 'text-[#94A0B8] hover:text-white'
               }`}
               title="เลื่อนแคนวาส (หรือกด Space ค้าง)"
             >
               <Hand className="w-3.5 h-3.5" />
+            </button>
+            <button
+              id="btn-tool-brush"
+              onClick={() => {
+                setBrushToolActive((b) => !b);
+                setPanToolActive(false);
+              }}
+              className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+                brushToolActive
+                  ? 'bg-violet-600 text-white'
+                  : 'text-[#94A0B8] hover:text-white'
+              }`}
+              title="แปรงลบและซ่อมฉากหลัง (Magic Healing Brush)"
+            >
+              <Paintbrush className="w-3.5 h-3.5" />
             </button>
           </div>
 

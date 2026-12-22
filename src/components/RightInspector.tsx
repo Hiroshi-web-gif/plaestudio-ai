@@ -5,6 +5,7 @@ import {
   AlignRight,
   BookMarked,
   CopyCheck,
+  Eraser,
   Eye,
   EyeOff,
   FileText,
@@ -53,6 +54,7 @@ interface RightInspectorProps {
   onAutoFitBlock: (blockId: string) => void;
   onAutoFitAllInPage: () => void;
   onDeleteBlock: (blockId: string) => void;
+  onRecleanSingleBlock: (blockId: string, modeOverride?: 'patch' | 'diffusion') => void;
   onUpdateSettings: (patch: Partial<StudioSettings>) => void;
   onAddGlossaryEntry: (source: string, target: string, note?: string) => void;
   onUpdateGlossaryEntry: (id: string, patch: Partial<GlossaryEntry>) => void;
@@ -77,6 +79,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onAutoFitBlock,
   onAutoFitAllInPage,
   onDeleteBlock,
+  onRecleanSingleBlock,
   onUpdateSettings,
   onAddGlossaryEntry,
   onUpdateGlossaryEntry,
@@ -299,6 +302,96 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <CopyCheck className="w-3.5 h-3.5" />
                   ใช้สไตล์นี้กับทุกกล่องในหน้านี้
                 </button>
+
+                {/* Floating Text Toggle + Single-Block Re-Clean */}
+                <div className="rounded-xl bg-[#1D212E] border border-[#2A3042] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="checkbox-floating-text"
+                      className="flex items-center gap-2 text-[11px] font-semibold text-[#E2E8F0] cursor-pointer select-none"
+                    >
+                      <input
+                        id="checkbox-floating-text"
+                        type="checkbox"
+                        checked={selectedBlock.hasBubble === false}
+                        onChange={(e) => {
+                          const isFloating = e.target.checked;
+                          onUpdateBlock(
+                            selectedBlock.id,
+                            {
+                              hasBubble: !isFloating,
+                              hasOutline: isFloating ? (selectedBlock.hasOutline ?? true) : selectedBlock.hasOutline,
+                            },
+                            true
+                          );
+                        }}
+                        className="w-3.5 h-3.5 rounded border-[#3A4259] bg-[#0F1117] accent-indigo-500 cursor-pointer"
+                      />
+                      <span>ข้อความลอย (นอกบอลลูน)</span>
+                    </label>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${
+                        selectedBlock.hasBubble === false
+                          ? 'bg-violet-500/20 text-violet-300 border-violet-500/40'
+                          : 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                      }`}
+                    >
+                      {selectedBlock.hasBubble === false ? 'ลอยบนภาพ' : 'ในบอลลูน'}
+                    </span>
+                  </div>
+
+                  <div className="pt-2 border-t border-[#2A3042] space-y-2">
+                    <div className="text-[10px] font-semibold text-[#94A0B8] uppercase tracking-wider">
+                      คลีนเฉพาะกล่องนี้
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between text-[10.5px] mb-1">
+                        <span className="text-[#94A0B8]">ขยายขอบขาวรอบตัวอักษร (Halo Expand)</span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {selectedBlock.haloExpand ?? (selectedBlock.hasOutline ? 3 : 2)}px
+                        </span>
+                      </div>
+                      <input
+                        id="slider-halo-expand"
+                        type="range"
+                        min={0}
+                        max={6}
+                        step={1}
+                        value={selectedBlock.haloExpand ?? (selectedBlock.hasOutline ? 3 : 2)}
+                        onChange={(e) =>
+                          onUpdateBlock(
+                            selectedBlock.id,
+                            { haloExpand: Number(e.target.value) },
+                            false
+                          )
+                        }
+                        className="w-full studio-slider"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        id="btn-reclean-single-block"
+                        onClick={() => onRecleanSingleBlock(selectedBlock.id, 'patch')}
+                        className="h-8 rounded-lg bg-violet-600/85 hover:bg-violet-500 text-white text-[10.5px] font-semibold inline-flex items-center justify-center gap-1 shadow-sm transition-colors cursor-pointer"
+                        title="ซ่อมลายฉากหลัง/สกรีนโทนด้วย Exemplar Patch Inpainting"
+                      >
+                        <Eraser className="w-3 h-3" />
+                        คลีนใหม่ (Patch)
+                      </button>
+                      <button
+                        id="btn-reclean-single-diffusion"
+                        onClick={() => onRecleanSingleBlock(selectedBlock.id, 'diffusion')}
+                        className="h-8 rounded-lg bg-[#252A3B] hover:bg-[#31384F] border border-[#38415A] text-[#E2E8F0] text-[10.5px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                        title="เกลี่ยสีเรียบเหมาะกับบอลลูนหรือพื้นหลังไล่สี"
+                      >
+                        <Sparkles className="w-3 h-3 text-sky-400" />
+                        คลีน (Diffusion)
+                      </button>
+                    </div>
+                  </div>
+                </div>
 
                 {/* Font family */}
                 <div className="rounded-xl bg-[#1D212E] border border-[#2A3042] p-3 space-y-2.5">

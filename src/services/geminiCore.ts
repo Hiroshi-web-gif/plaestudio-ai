@@ -285,7 +285,9 @@ export async function detectPageTextBlocks(
     '5. Classify category accurately as one of: "dialogue", "thought", "shout", "narration", "sfx".',
     '6. Estimate textColor and bgColor as 6-digit hex strings (e.g. "#000000" and "#FFFFFF").',
     '7. Set isVertical to true if the original lettering runs vertically (common in Japanese manga), otherwise false.',
-    '8. Assign unique short string IDs such as "b1", "b2", "b3" in reading order.',
+    '8. Set hasBubble to true if the text is enclosed inside a solid speech bubble, thought cloud, or narration box; set hasBubble to false if the text is floating directly over artwork, background, speed lines, gradients, or screentones.',
+    '9. Set hasOutline to true if the text has a contrasting white or black outer stroke/halo around the letters (very common on floating manga text and SFX), otherwise false.',
+    '10. Assign unique short string IDs such as "b1", "b2", "b3" in reading order.',
   ].join('\n');
 
   const responseSchema = {
@@ -316,6 +318,14 @@ export async function detectPageTextBlocks(
               type: Type.BOOLEAN,
               description: 'Whether the original text is laid out vertically',
             },
+            hasBubble: {
+              type: Type.BOOLEAN,
+              description: 'true if enclosed inside a speech bubble or narration box; false if floating directly over artwork/screentone',
+            },
+            hasOutline: {
+              type: Type.BOOLEAN,
+              description: 'true if the letters have a contrasting white/black outer stroke or halo',
+            },
           },
           required: [
             'id',
@@ -325,6 +335,8 @@ export async function detectPageTextBlocks(
             'textColor',
             'bgColor',
             'isVertical',
+            'hasBubble',
+            'hasOutline',
           ],
         },
       },
@@ -386,6 +398,8 @@ export async function detectPageTextBlocks(
             textColor: normalizeHex(b.textColor, validCat === 'sfx' ? '#FFFFFF' : '#111111'),
             bgColor: normalizeHex(b.bgColor, '#FFFFFF'),
             isVertical: Boolean(b.isVertical),
+            hasBubble: typeof b.hasBubble === 'boolean' ? b.hasBubble : validCat !== 'sfx',
+            hasOutline: typeof b.hasOutline === 'boolean' ? b.hasOutline : validCat === 'sfx',
           };
         })
         .filter((b) => includeSfx || b.category !== 'sfx');

@@ -112,6 +112,7 @@ export function App() {
           onTranslateCurrentPage={() =>
             studio.activePage && studio.translatePages([studio.activePage.id])
           }
+          onApplyHealingBrush={studio.applyHealingBrush}
         />
 
         {isInspectorOpen && (
@@ -148,6 +149,7 @@ export function App() {
             onAutoFitBlock={studio.autoFitBlock}
             onAutoFitAllInPage={studio.autoFitAllInPage}
             onDeleteBlock={studio.deleteBlock}
+            onRecleanSingleBlock={studio.recleanSingleBlock}
             onUpdateSettings={studio.updateSettings}
             onAddGlossaryEntry={studio.addGlossaryEntry}
             onUpdateGlossaryEntry={studio.updateGlossaryEntry}

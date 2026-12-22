@@ -97,7 +97,7 @@ export function buildCanvasFont(style: Pick<BlockStyle, 'fontFamily' | 'fontWeig
   return `${italic}${style.fontWeight} ${Math.round(style.fontSize)}px "${style.fontFamily}", "Noto Sans Thai", sans-serif`;
 }
 
-function isDarkColor(hex: string): boolean {
+export function isDarkColor(hex: string): boolean {
   const clean = hex.replace('#', '');
   if (clean.length !== 6) return false;
   const r = parseInt(clean.slice(0, 2), 16);
@@ -141,11 +141,12 @@ export function normalizedBoxToPixelRect(
 }
 
 export function buildDefaultBlockStyle(
-  raw: Pick<DetectedRawBlock, 'category' | 'textColor' | 'bgColor'>,
+  raw: Pick<DetectedRawBlock, 'category' | 'textColor' | 'bgColor' | 'hasBubble' | 'hasOutline'>,
   imgW: number
 ): BlockStyle {
   const baseFont = Math.max(16, Math.min(34, Math.round(imgW * 0.025)));
   const darkBg = isDarkColor(raw.bgColor);
+  const isFloating = raw.hasBubble === false;
 
   let fontFamily: ThaiFontFamily = 'Prompt';
   let fontWeight: BlockStyle['fontWeight'] = 600;
@@ -178,9 +179,16 @@ export function buildDefaultBlockStyle(
     fontSize = Math.round(baseFont * 1.55);
     color = raw.textColor && raw.textColor !== '#000000' ? raw.textColor : '#FFFFFF';
     strokeColor = isDarkColor(color) ? '#FFFFFF' : '#111827';
-    strokeWidth = Math.max(3, Math.round(baseFont * 0.16));
+    strokeWidth = Math.max(3.5, Math.round(baseFont * 0.16));
     shadowEnabled = true;
     rotation = -5;
+  }
+
+  // Smart Auto-Stroke for Floating Thai Text (hasBubble === false)
+  if (isFloating) {
+    const darkText = isDarkColor(color);
+    strokeColor = darkText ? '#FFFFFF' : '#000000';
+    strokeWidth = Math.max(3.5, strokeWidth);
   }
 
   return {

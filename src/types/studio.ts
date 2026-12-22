@@ -6,6 +6,8 @@ export type CleaningMode = 'ai' | 'local';
 
 export type CleaningScope = 'all' | 'keep_sfx';
 
+export type HealingBrushMode = 'diffusion' | 'patch';
+
 export type SourceLanguage = 'auto' | 'ja' | 'ko' | 'zh' | 'en';
 
 export type TonePreset =
@@ -77,6 +79,10 @@ export interface DetectedRawBlock {
   textColor: string;
   bgColor: string;
   isVertical: boolean;
+  /** true if inside a speech/narration box, false if floating directly over artwork/screentone */
+  hasBubble?: boolean;
+  /** true if floating text has a contrasting white/black outer stroke/halo */
+  hasOutline?: boolean;
 }
 
 export interface TextBlock extends DetectedRawBlock {
@@ -90,6 +96,8 @@ export interface TextBlock extends DetectedRawBlock {
   style: BlockStyle;
   /** Keep optional user-lock when resizing */
   autoFitLocked?: boolean;
+  /** Per-block halo expansion radius (0-6px) for floating text local inpainting */
+  haloExpand?: number;
 }
 
 export interface MangaPage {
