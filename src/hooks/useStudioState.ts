@@ -799,24 +799,60 @@ export function useStudioState() {
           }
 
           const { base64, mimeType } = await getApiImagePayload(page);
-          const result = await runCleanPageWithAI(
-            {
-              imageBase64: base64,
-              mimeType,
-              cleaningScope: s.cleaningScope,
-              model: s.imageModel,
-            },
-            s.apiKey,
-            hasServerKeyRef.current
-          );
-          patchPage(page.id, (p) => ({
-            ...p,
-            cleanedUrl: result.imageDataUrl,
-            cleanedMode: 'ai',
-            hasCleaned: true,
-            status: p.hasTranslated ? 'translated' : 'cleaned',
-          }));
-          successCount++;
+          try {
+            const result = await runCleanPageWithAI(
+              {
+                imageBase64: base64,
+                mimeType,
+                cleaningScope: s.cleaningScope,
+                model: s.imageModel,
+              },
+              s.apiKey,
+              hasServerKeyRef.current
+            );
+            patchPage(page.id, (p) => ({
+              ...p,
+              cleanedUrl: result.imageDataUrl,
+              cleanedMode: 'ai',
+              hasCleaned: true,
+              status: p.hasTranslated ? 'translated' : 'cleaned',
+            }));
+            successCount++;
+          } catch (aiErr) {
+            const rawErr = String(aiErr instanceof Error ? aiErr.message : aiErr).toLowerCase();
+            const isQuotaOrOverload =
+              rawErr.includes('429') ||
+              rawErr.includes('quota') ||
+              rawErr.includes('resource_exhausted') ||
+              rawErr.includes('rate limit') ||
+              rawErr.includes('503') ||
+              rawErr.includes('unavailable') ||
+              rawErr.includes('high demand');
+
+            const latestPage = pagesRef.current.find((p) => p.id === page.id) ?? page;
+            if (isQuotaOrOverload && latestPage.blocks.length > 0) {
+              const cleanedUrl = await cleanPageLocally(
+                latestPage.originalUrl,
+                latestPage.blocks,
+                s.cleaningScope
+              );
+              patchPage(page.id, (p) => ({
+                ...p,
+                cleanedUrl,
+                cleanedMode: 'local',
+                hasCleaned: true,
+                status: p.hasTranslated ? 'translated' : 'cleaned',
+              }));
+              successCount++;
+              pushToast({
+                type: 'warning',
+                title: `สลับใช้คลีนไว (Local) อัตโนมัติ: ${page.name}`,
+                message: 'โมเดล AI คลีนภาพติดโควต้า (429) หรือหนาแน่น จึงใช้คลีนไวในเครื่องแทนให้ทันที',
+              });
+            } else {
+              throw aiErr;
+            }
+          }
         } catch (err) {
           const msg = formatGeminiErrorInThai(err);
           patchPage(page.id, (p) => ({

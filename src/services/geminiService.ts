@@ -32,7 +32,10 @@ export function formatGeminiErrorInThai(err: unknown): string {
     return 'API Key ไม่ถูกต้องหรือหมดอายุ กรุณาตรวจสอบคีย์ในแท็บ "ตั้งค่าและคลังศัพท์"';
   }
   if (lower.includes('429') || lower.includes('quota') || lower.includes('rate limit') || lower.includes('resource_exhausted')) {
-    return 'เกินขีดจำกัดการใช้งาน (Rate Limit / Quota 429) กรุณารอสักครู่แล้วกดลองใหม่';
+    return 'เกินขีดจำกัดการใช้งาน (Rate Limit / Quota 429) กรุณารอสักครู่แล้วกดลองใหม่ หรือสลับไปใช้ "คลีนไว Local"';
+  }
+  if (lower.includes('503') || lower.includes('unavailable') || lower.includes('high demand') || lower.includes('overloaded')) {
+    return 'โมเดล AI มีผู้ใช้งานหนาแน่นชั่วคราว (503) ระบบลองสลับโมเดลสำรองแล้ว กรุณารอสักครู่แล้วกดลองใหม่';
   }
   if (lower.includes('403') || lower.includes('permission_denied')) {
     return 'ไม่มีสิทธิ์เข้าถึงโมเดลนี้ กรุณาตรวจสอบสิทธิ์หรือเปลี่ยนโมเดลในตั้งค่า';

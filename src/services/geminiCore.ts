@@ -70,11 +70,17 @@ export interface CleanResult {
   usedModel: string;
 }
 
-const TEXT_FALLBACK_CHAIN = ['gemini-helium', 'gemini-3.8-flash'];
+const TEXT_FALLBACK_CHAIN = [
+  'gemini-helium',
+  'gemini-3.8-flash',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+];
 const IMAGE_FALLBACK_CHAIN = [
   'gemini-nano-banana-3',
   'gemini-nano-banana-2.1',
   'gemini-3.1-flash-image',
+  'gemini-2.5-flash-image',
 ];
 
 export const CLEAN_PROMPT_FULL = `Act as a professional manga/manhwa redrawer and cleaner. Perform high-precision text removal and seamless inpainting on this comic page.
@@ -124,8 +130,71 @@ function isModelUnavailableError(err: unknown): boolean {
     msg.includes('does not exist') ||
     msg.includes('unknown model') ||
     msg.includes('model not available') ||
-    msg.includes('permission') && msg.includes('model')
+    (msg.includes('permission') && msg.includes('model'))
   );
+}
+
+function isTemporaryOverloadError(err: unknown): boolean {
+  const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('deadline_exceeded')
+  );
+}
+
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('rate limit')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function callWithModelFallback<T>(
+  candidates: string[],
+  fn: (model: string) => Promise<T>,
+  fallbackMessage: string
+): Promise<T> {
+  let lastError: unknown;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    const hasNext = i < candidates.length - 1;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await fn(model);
+      } catch (err) {
+        lastError = err;
+        // Retry same model once on transient 503 high demand
+        if (isTemporaryOverloadError(err) && attempt === 0) {
+          await sleep(1200);
+          continue;
+        }
+        // Try next fallback model on 404, 503, or 429 quota/rate limit
+        if (
+          hasNext &&
+          (isModelUnavailableError(err) ||
+            isTemporaryOverloadError(err) ||
+            isQuotaOrRateLimitError(err))
+        ) {
+          break;
+        }
+        throw err;
+      }
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(fallbackMessage);
 }
 
 function buildFallbackList(preferred: string | undefined, defaults: string[]): string[] {
@@ -264,10 +333,10 @@ export async function detectPageTextBlocks(
   };
 
   const candidates = buildFallbackList(params.model, TEXT_FALLBACK_CHAIN);
-  let lastError: unknown;
 
-  for (const model of candidates) {
-    try {
+  return callWithModelFallback(
+    candidates,
+    async (model) => {
       const response = await ai.models.generateContent({
         model,
         contents: [
@@ -322,16 +391,9 @@ export async function detectPageTextBlocks(
         .filter((b) => includeSfx || b.category !== 'sfx');
 
       return { blocks: cleanedBlocks, usedModel: model };
-    } catch (err) {
-      lastError = err;
-      if (isModelUnavailableError(err) && model !== candidates[candidates.length - 1]) {
-        continue;
-      }
-      throw err;
-    }
-  }
-
-  throw lastError instanceof Error ? lastError : new Error('เกิดข้อผิดพลาดในการตรวจจับข้อความ');
+    },
+    'เกิดข้อผิดพลาดในการตรวจจับข้อความ'
+  );
 }
 
 /**
@@ -342,10 +404,10 @@ export async function cleanPageWithAI(
   params: CleanRequestParams
 ): Promise<CleanResult> {
   const candidates = buildFallbackList(params.model, IMAGE_FALLBACK_CHAIN);
-  let lastError: unknown;
 
-  for (const model of candidates) {
-    try {
+  return callWithModelFallback(
+    candidates,
+    async (model) => {
       const response = await ai.models.generateContent({
         model,
         contents: [
@@ -377,16 +439,9 @@ export async function cleanPageWithAI(
       }
 
       throw new Error(`โมเดล ${model} ไม่ได้ส่งรูปภาพที่คลีนแล้วกลับมา`);
-    } catch (err) {
-      lastError = err;
-      if (isModelUnavailableError(err) && model !== candidates[candidates.length - 1]) {
-        continue;
-      }
-      throw err;
-    }
-  }
-
-  throw lastError instanceof Error ? lastError : new Error('เกิดข้อผิดพลาดในการคลีนภาพด้วย AI');
+    },
+    'เกิดข้อผิดพลาดในการคลีนภาพด้วย AI'
+  );
 }
 
 /**
@@ -466,10 +521,10 @@ export async function translatePagesBatch(
   };
 
   const candidates = buildFallbackList(params.model, TEXT_FALLBACK_CHAIN);
-  let lastError: unknown;
 
-  for (const model of candidates) {
-    try {
+  return callWithModelFallback(
+    candidates,
+    async (model) => {
       const response = await ai.models.generateContent({
         model,
         contents: prompt,
@@ -495,14 +550,7 @@ export async function translatePagesBatch(
         pages: Array.isArray(parsed?.pages) ? parsed.pages : [],
         usedModel: model,
       };
-    } catch (err) {
-      lastError = err;
-      if (isModelUnavailableError(err) && model !== candidates[candidates.length - 1]) {
-        continue;
-      }
-      throw err;
-    }
-  }
-
-  throw lastError instanceof Error ? lastError : new Error('เกิดข้อผิดพลาดในการแปลภาษาไทย');
+    },
+    'เกิดข้อผิดพลาดในการแปลภาษาไทย'
+  );
 }
