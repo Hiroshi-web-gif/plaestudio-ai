@@ -1,0 +1,1294 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  BlockStyle,
+  GlossaryEntry,
+  LayerVisibility,
+  MangaPage,
+  PipelineProgress,
+  RightTab,
+  StudioSettings,
+  TextBlock,
+  ToastMessage,
+} from '../types/studio';
+import { DEFAULT_GLOSSARY, DEFAULT_SETTINGS } from '../types/studio';
+import {
+  checkServerApiKeyStatus,
+  formatGeminiErrorInThai,
+  runCleanPageWithAI,
+  runDetectTextBlocks,
+  runTranslatePagesBatch,
+} from '../services/geminiService';
+import {
+  exportAllPagesPdf,
+  exportBatchPsdZip,
+  exportBatchZip,
+  exportCurrentPage,
+  exportCurrentPagePsd,
+  exportStitchedManhwaPng,
+} from '../utils/exporter';
+import {
+  cleanPageLocally,
+  createApiImagePayload,
+  dataUrlToBase64AndMime,
+  ingestFilesAndZips,
+  loadImageElement,
+  sliceExistingPage,
+} from '../utils/imageProcessing';
+import { createSampleMangaPage, createSampleManhwaPages } from '../utils/sampleGenerator';
+import { autoFitBlockFontSize, buildDefaultBlockStyle, rawBlockToTextBlock } from '../utils/thaiTypography';
+
+const SETTINGS_STORAGE_KEY = 'plaestudio_settings_v1';
+const GLOSSARY_STORAGE_KEY = 'plaestudio_glossary_v1';
+const MAX_HISTORY_PER_PAGE = 40;
+const TRANSLATION_BATCH_SIZE = 12;
+
+interface HistoryStack {
+  past: TextBlock[][];
+  future: TextBlock[][];
+}
+
+function loadSettings(): StudioSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<StudioSettings>) };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function loadGlossary(): GlossaryEntry[] {
+  try {
+    const raw = localStorage.getItem(GLOSSARY_STORAGE_KEY);
+    if (!raw) return DEFAULT_GLOSSARY;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as GlossaryEntry[]) : DEFAULT_GLOSSARY;
+  } catch {
+    return DEFAULT_GLOSSARY;
+  }
+}
+
+function cloneBlocks(blocks: TextBlock[]): TextBlock[] {
+  return blocks.map((b) => ({
+    ...b,
+    box_2d: [...b.box_2d] as [number, number, number, number],
+    style: { ...b.style },
+  }));
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export function useStudioState() {
+  const [pages, setPages] = useState<MangaPage[]>([]);
+  const [activePageId, setActivePageId] = useState<string | null>(null);
+  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [rightTab, setRightTab] = useState<RightTab>('script');
+  const [settings, setSettings] = useState<StudioSettings>(loadSettings);
+  const [glossary, setGlossary] = useState<GlossaryEntry[]>(loadGlossary);
+  const [hasServerKey, setHasServerKey] = useState(false);
+
+  const [layers, setLayers] = useState<LayerVisibility>({
+    original: true,
+    cleaned: true,
+    text: true,
+    guides: false,
+  });
+
+  const [progress, setProgress] = useState<PipelineProgress>({
+    active: false,
+    stepLabel: '',
+    current: 0,
+    total: 0,
+  });
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const historyMapRef = useRef<Map<string, HistoryStack>>(new Map());
+  const [, bumpHistoryTick] = useState(0);
+
+  // Keep fresh refs for async batch pipelines
+  const pagesRef = useRef<MangaPage[]>(pages);
+  pagesRef.current = pages;
+  const settingsRef = useRef<StudioSettings>(settings);
+  settingsRef.current = settings;
+  const glossaryRef = useRef<GlossaryEntry[]>(glossary);
+  glossaryRef.current = glossary;
+  const hasServerKeyRef = useRef<boolean>(hasServerKey);
+  hasServerKeyRef.current = hasServerKey;
+
+  // Check if Vite server proxy has GEMINI_API_KEY configured
+  useEffect(() => {
+    checkServerApiKeyStatus().then(setHasServerKey);
+  }, []);
+
+  // Persist settings & glossary
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // ignore quota issues
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(GLOSSARY_STORAGE_KEY, JSON.stringify(glossary));
+    } catch {
+      // ignore quota issues
+    }
+  }, [glossary]);
+
+  const activePage = useMemo(
+    () => pages.find((p) => p.id === activePageId) ?? null,
+    [pages, activePageId]
+  );
+
+  const hasApiKey = Boolean(settings.apiKey.trim()) || hasServerKey;
+
+  const pushToast = useCallback(
+    (toast: Omit<ToastMessage, 'id'>, autoDismissMs = 5000) => {
+      const id = crypto.randomUUID();
+      setToasts((prev) => [...prev.slice(-4), { ...toast, id }]);
+      if (autoDismissMs > 0 && toast.type !== 'error') {
+        setTimeout(() => {
+          setToasts((prev) => prev.filter((t) => t.id !== id));
+        }, autoDismissMs);
+      }
+    },
+    []
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const updateSettings = useCallback((patch: Partial<StudioSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const updateLayers = useCallback((patch: Partial<LayerVisibility>) => {
+    setLayers((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const patchPage = useCallback((pageId: string, updater: (p: MangaPage) => MangaPage) => {
+    setPages((prev) => prev.map((p) => (p.id === pageId ? updater(p) : p)));
+  }, []);
+
+  // Per-page Undo / Redo helpers
+  const ensureHistory = (pageId: string): HistoryStack => {
+    let stack = historyMapRef.current.get(pageId);
+    if (!stack) {
+      stack = { past: [], future: [] };
+      historyMapRef.current.set(pageId, stack);
+    }
+    return stack;
+  };
+
+  const commitHistorySnapshot = useCallback((targetPageId?: string) => {
+    const pid = targetPageId ?? activePageId;
+    if (!pid) return;
+    const target = pagesRef.current.find((p) => p.id === pid);
+    if (!target) return;
+    const stack = ensureHistory(pid);
+    stack.past.push(cloneBlocks(target.blocks));
+    if (stack.past.length > MAX_HISTORY_PER_PAGE) {
+      stack.past.shift();
+    }
+    stack.future = [];
+    bumpHistoryTick((n) => n + 1);
+  }, [activePageId]);
+
+  const canUndo = activePageId
+    ? (historyMapRef.current.get(activePageId)?.past.length ?? 0) > 0
+    : false;
+  const canRedo = activePageId
+    ? (historyMapRef.current.get(activePageId)?.future.length ?? 0) > 0
+    : false;
+
+  const undo = useCallback(() => {
+    if (!activePageId) return;
+    const stack = historyMapRef.current.get(activePageId);
+    const current = pagesRef.current.find((p) => p.id === activePageId);
+    if (!stack || !current || stack.past.length === 0) return;
+    const prevBlocks = stack.past.pop()!;
+    stack.future.push(cloneBlocks(current.blocks));
+    patchPage(activePageId, (p) => ({ ...p, blocks: prevBlocks }));
+    bumpHistoryTick((n) => n + 1);
+  }, [activePageId, patchPage]);
+
+  const redo = useCallback(() => {
+    if (!activePageId) return;
+    const stack = historyMapRef.current.get(activePageId);
+    const current = pagesRef.current.find((p) => p.id === activePageId);
+    if (!stack || !current || stack.future.length === 0) return;
+    const nextBlocks = stack.future.pop()!;
+    stack.past.push(cloneBlocks(current.blocks));
+    patchPage(activePageId, (p) => ({ ...p, blocks: nextBlocks }));
+    bumpHistoryTick((n) => n + 1);
+  }, [activePageId, patchPage]);
+
+  // Select block (also updates active page selection cleanly)
+  const selectPage = useCallback((pageId: string) => {
+    setActivePageId(pageId);
+    setSelectedBlockId(null);
+  }, []);
+
+  // Upload & Preprocess (Step 1)
+  const handleUploadFiles = useCallback(
+    async (files: FileList | File[]) => {
+      try {
+        setProgress({
+          active: true,
+          stepLabel: 'กำลังเตรียมไฟล์ภาพ...',
+          current: 0,
+          total: files.length,
+        });
+        const { pages: newPages, slicedCount, zipCount, pdfCount } = await ingestFilesAndZips(files, {
+          autoSliceEnabled: settingsRef.current.autoSliceEnabled,
+          sliceHeight: settingsRef.current.sliceHeight,
+          onProgress: (detail) =>
+            setProgress((prev) => ({ ...prev, detail, current: Math.min(prev.total, prev.current + 1) })),
+        });
+
+        if (newPages.length === 0) {
+          pushToast({
+            type: 'warning',
+            title: 'ไม่พบไฟล์รูปภาพที่รองรับ',
+            message: 'กรุณาอัปโหลดไฟล์ JPG, PNG, WEBP, .PDF หรือ .ZIP ที่บรรจุรูปภาพ',
+          });
+          return;
+        }
+
+        setPages((prev) => [...prev, ...newPages]);
+        setActivePageId((curr) => curr ?? newPages[0].id);
+
+        const extras: string[] = [];
+        if (pdfCount > 0) extras.push(`แปลง ${pdfCount} PDF`);
+        if (zipCount > 0) extras.push(`แตก ${zipCount} ZIP`);
+        if (slicedCount > 0) extras.push(`ตัดภาพยาวอัตโนมัติ ${slicedCount} ไฟล์`);
+
+        pushToast({
+          type: 'success',
+          title: `เพิ่มสำเร็จ ${newPages.length} หน้า`,
+          message: extras.length > 0 ? extras.join(' • ') : 'เรียงลำดับชื่อไฟล์อัตโนมัติแล้ว',
+        });
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'อัปโหลดไฟล์ไม่สำเร็จ',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      }
+    },
+    [pushToast]
+  );
+
+  // Sample loaders
+  const loadSampleManga = useCallback(async () => {
+    try {
+      setProgress({ active: true, stepLabel: 'กำลังสร้างหน้าตัวอย่างมังงะ...', current: 1, total: 1 });
+      const sample = await createSampleMangaPage();
+      setPages((prev) => [...prev, sample]);
+      setActivePageId(sample.id);
+      setSelectedBlockId(null);
+      updateSettings({ readingDirection: 'rtl', sourceLanguage: 'ja', tonePreset: 'fantasy' });
+      pushToast({
+        type: 'success',
+        title: 'โหลดตัวอย่างมังงะญี่ปุ่น (R→L) แล้ว',
+        message: 'กด "แปลครบจบในคลิกเดียว" เพื่อทดสอบการทำงานทั้ง 5 ขั้นตอนได้ทันที',
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'โหลดตัวอย่างไม่สำเร็จ',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+    }
+  }, [pushToast, updateSettings]);
+
+  const loadSampleManhwa = useCallback(async () => {
+    try {
+      setProgress({
+        active: true,
+        stepLabel: 'กำลังสร้างตัวอย่างมังฮวาภาพยาว (800×2880)...',
+        current: 1,
+        total: 1,
+      });
+      const sliced = await createSampleManhwaPages(
+        settingsRef.current.autoSliceEnabled,
+        settingsRef.current.sliceHeight
+      );
+      setPages((prev) => [...prev, ...sliced]);
+      setActivePageId(sliced[0].id);
+      setSelectedBlockId(null);
+      updateSettings({ readingDirection: 'ltr', sourceLanguage: 'ko', tonePreset: 'fantasy' });
+      pushToast({
+        type: 'success',
+        title:
+          sliced.length > 1
+            ? `ตัดภาพมังฮวายาวอัตโนมัติเป็น ${sliced.length} หน้าแล้ว!`
+            : 'โหลดตัวอย่างมังฮวาภาพยาวแล้ว',
+        message:
+          sliced.length > 1
+            ? `ระบบตรวจจับอัตราส่วนแนวตั้งและตัดตามช่องว่างเฟรม (~${settingsRef.current.sliceHeight}px)`
+            : 'คุณสามารถกดปุ่มกรรไกรด้านซ้ายเพื่อตัดภาพเป็นท่อนได้ภายหลัง',
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'โหลดตัวอย่างมังฮวาไม่สำเร็จ',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+    }
+  }, [pushToast, updateSettings]);
+
+  // Page reordering, deleting, manual slicing
+  const movePage = useCallback((index: number, delta: -1 | 1) => {
+    setPages((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(target, 0, item);
+      return copy;
+    });
+  }, []);
+
+  const deletePage = useCallback((pageId: string) => {
+    historyMapRef.current.delete(pageId);
+    setPages((prev) => {
+      const idx = prev.findIndex((p) => p.id === pageId);
+      const next = prev.filter((p) => p.id !== pageId);
+      setActivePageId((curr) => {
+        if (curr !== pageId) return curr;
+        if (next.length === 0) return null;
+        return next[Math.min(idx, next.length - 1)].id;
+      });
+      return next;
+    });
+    setSelectedBlockId(null);
+  }, []);
+
+  const slicePageManually = useCallback(
+    async (pageId: string) => {
+      const target = pagesRef.current.find((p) => p.id === pageId);
+      if (!target) return;
+      try {
+        setProgress({
+          active: true,
+          stepLabel: 'กำลังตัดภาพยาว...',
+          current: 1,
+          total: 1,
+          detail: target.name,
+        });
+        const slices = await sliceExistingPage(target, settingsRef.current.sliceHeight);
+        if (slices.length <= 1) {
+          pushToast({
+            type: 'info',
+            title: 'ภาพนี้สั้นพอแล้ว',
+            message: 'ไม่จำเป็นต้องตัดเพิ่ม',
+          });
+          return;
+        }
+        setPages((prev) => {
+          const idx = prev.findIndex((p) => p.id === pageId);
+          if (idx === -1) return prev;
+          const next = [...prev];
+          next.splice(idx, 1, ...slices);
+          return next;
+        });
+        setActivePageId(slices[0].id);
+        pushToast({
+          type: 'success',
+          title: `ตัดภาพสำเร็จ ${slices.length} ท่อน`,
+          message: `ตัดที่ความสูง ~${settingsRef.current.sliceHeight}px โดยคงความคมชัดเดิม`,
+        });
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'ตัดภาพไม่สำเร็จ',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      }
+    },
+    [pushToast]
+  );
+
+  // Text block mutations
+  const updateBlock = useCallback(
+    (blockId: string, patch: Partial<TextBlock>, commitHistory = false) => {
+      if (!activePageId) return;
+      if (commitHistory) commitHistorySnapshot(activePageId);
+      patchPage(activePageId, (p) => ({
+        ...p,
+        blocks: p.blocks.map((b) => (b.id === blockId ? { ...b, ...patch } : b)),
+      }));
+    },
+    [activePageId, commitHistorySnapshot, patchPage]
+  );
+
+  const updateBlockStyle = useCallback(
+    (blockId: string, stylePatch: Partial<BlockStyle>) => {
+      if (!activePageId) return;
+      commitHistorySnapshot(activePageId);
+      patchPage(activePageId, (p) => ({
+        ...p,
+        blocks: p.blocks.map((b) =>
+          b.id === blockId ? { ...b, style: { ...b.style, ...stylePatch } } : b
+        ),
+      }));
+    },
+    [activePageId, commitHistorySnapshot, patchPage]
+  );
+
+  const applyStyleToAllInPage = useCallback(
+    (sourceBlock: TextBlock) => {
+      if (!activePageId) return;
+      commitHistorySnapshot(activePageId);
+      patchPage(activePageId, (p) => ({
+        ...p,
+        blocks: p.blocks.map((b) => {
+          const mergedStyle: BlockStyle = {
+            ...sourceBlock.style,
+            rotation: b.category === 'sfx' ? b.style.rotation : sourceBlock.style.rotation,
+          };
+          const fitted = autoFitBlockFontSize({ ...b, style: mergedStyle });
+          return {
+            ...b,
+            style: { ...mergedStyle, fontSize: fitted },
+          };
+        }),
+      }));
+      pushToast({
+        type: 'success',
+        title: 'ใช้สไตล์กับทุกกล่องในหน้านี้แล้ว',
+        message: `ปรับใช้ฟอนต์ ${sourceBlock.style.fontFamily} และคำนวณขนาด Auto-Fit เรียบร้อย`,
+      });
+    },
+    [activePageId, commitHistorySnapshot, patchPage, pushToast]
+  );
+
+  const autoFitBlock = useCallback(
+    (blockId: string) => {
+      if (!activePageId) return;
+      const page = pagesRef.current.find((p) => p.id === activePageId);
+      const block = page?.blocks.find((b) => b.id === blockId);
+      if (!block) return;
+      const size = autoFitBlockFontSize(block);
+      updateBlockStyle(blockId, { fontSize: size });
+    },
+    [activePageId, updateBlockStyle]
+  );
+
+  const autoFitAllInPage = useCallback(() => {
+    if (!activePageId) return;
+    commitHistorySnapshot(activePageId);
+    patchPage(activePageId, (p) => ({
+      ...p,
+      blocks: p.blocks.map((b) => ({
+        ...b,
+        style: { ...b.style, fontSize: autoFitBlockFontSize(b) },
+      })),
+    }));
+    pushToast({
+      type: 'success',
+      title: 'Auto-Fit ทั้งหน้าเรียบร้อย',
+    });
+  }, [activePageId, commitHistorySnapshot, patchPage, pushToast]);
+
+  const addTextBlock = useCallback(() => {
+    if (!activePageId) return;
+    const page = pagesRef.current.find((p) => p.id === activePageId);
+    if (!page) return;
+    commitHistorySnapshot(activePageId);
+    const w = Math.round(Math.min(260, page.width * 0.34));
+    const h = Math.round(Math.min(120, page.height * 0.12));
+    const x = Math.round((page.width - w) / 2);
+    const y = Math.round((page.height - h) / 2);
+    const newBlock: TextBlock = {
+      id: `manual_${crypto.randomUUID().slice(0, 6)}`,
+      box_2d: [
+        Math.round((y / page.height) * 1000),
+        Math.round((x / page.width) * 1000),
+        Math.round(((y + h) / page.height) * 1000),
+        Math.round(((x + w) / page.width) * 1000),
+      ],
+      originalText: '',
+      translatedText: 'พิมพ์ข้อความภาษาไทย',
+      category: 'dialogue',
+      textColor: '#111111',
+      bgColor: '#FFFFFF',
+      isVertical: false,
+      x,
+      y,
+      width: w,
+      height: h,
+      style: {
+        ...buildDefaultBlockStyle(
+          { category: 'dialogue', textColor: '#111111', bgColor: '#FFFFFF' },
+          page.width
+        ),
+        bgPatchEnabled: true,
+      },
+    };
+    patchPage(activePageId, (p) => ({
+      ...p,
+      blocks: [...p.blocks, newBlock],
+    }));
+    setSelectedBlockId(newBlock.id);
+    setRightTab('style');
+  }, [activePageId, commitHistorySnapshot, patchPage]);
+
+  const duplicateBlock = useCallback(
+    (blockId: string) => {
+      if (!activePageId) return;
+      const page = pagesRef.current.find((p) => p.id === activePageId);
+      const src = page?.blocks.find((b) => b.id === blockId);
+      if (!src || !page) return;
+      commitHistorySnapshot(activePageId);
+      const copy: TextBlock = {
+        ...src,
+        id: `copy_${crypto.randomUUID().slice(0, 6)}`,
+        x: Math.min(page.width - src.width, src.x + 24),
+        y: Math.min(page.height - src.height, src.y + 24),
+        box_2d: [...src.box_2d] as [number, number, number, number],
+        style: { ...src.style },
+      };
+      patchPage(activePageId, (p) => ({ ...p, blocks: [...p.blocks, copy] }));
+      setSelectedBlockId(copy.id);
+    },
+    [activePageId, commitHistorySnapshot, patchPage]
+  );
+
+  const deleteBlock = useCallback(
+    (blockId: string) => {
+      if (!activePageId) return;
+      commitHistorySnapshot(activePageId);
+      patchPage(activePageId, (p) => ({
+        ...p,
+        blocks: p.blocks.filter((b) => b.id !== blockId),
+      }));
+      setSelectedBlockId((curr) => (curr === blockId ? null : curr));
+    },
+    [activePageId, commitHistorySnapshot, patchPage]
+  );
+
+  // Glossary mutations
+  const addGlossaryEntry = useCallback((source: string, target: string, note?: string) => {
+    setGlossary((prev) => [{ id: crypto.randomUUID(), source, target, note }, ...prev]);
+  }, []);
+
+  const updateGlossaryEntry = useCallback((id: string, patch: Partial<GlossaryEntry>) => {
+    setGlossary((prev) => prev.map((g) => (g.id === id ? { ...g, ...patch } : g)));
+  }, []);
+
+  const deleteGlossaryEntry = useCallback((id: string) => {
+    setGlossary((prev) => prev.filter((g) => g.id !== id));
+  }, []);
+
+  // Ensure downscaled API image payload exists
+  const getApiImagePayload = async (page: MangaPage): Promise<{ base64: string; mimeType: string }> => {
+    let apiDataUrl = page.apiImageDataUrl;
+    if (!apiDataUrl) {
+      const img = await loadImageElement(page.originalUrl);
+      apiDataUrl = createApiImagePayload(img, 1600, 0.9);
+      patchPage(page.id, (p) => ({ ...p, apiImageDataUrl: apiDataUrl }));
+    }
+    return dataUrlToBase64AndMime(apiDataUrl);
+  };
+
+  // === STEP 2A: OCR + Bounding Boxes ===
+  const detectPages = useCallback(
+    async (targetIds?: string[]) => {
+      const targets = targetIds
+        ? pagesRef.current.filter((p) => targetIds.includes(p.id))
+        : pagesRef.current;
+      if (targets.length === 0) return;
+
+      const s = settingsRef.current;
+      const liveApi = Boolean(s.apiKey.trim()) || hasServerKeyRef.current;
+      let successCount = 0;
+
+      setProgress({
+        active: true,
+        stepLabel: liveApi ? '1/3 กำลังตรวจจับข้อความ OCR ด้วย Gemini...' : '1/3 กำลังตรวจจับข้อความ (โหมดสาธิต)...',
+        current: 0,
+        total: targets.length,
+      });
+
+      for (let i = 0; i < targets.length; i++) {
+        const page = targets[i];
+        setProgress((prev) => ({ ...prev, current: i + 1, detail: page.name }));
+        patchPage(page.id, (p) => ({ ...p, status: 'processing', errorMessage: undefined }));
+
+        try {
+          if (!liveApi) {
+            if (page.demoBlocks && page.demoBlocks.length > 0) {
+              await delay(420);
+              const filteredDemo =
+                s.cleaningScope === 'keep_sfx'
+                  ? page.demoBlocks.filter((b) => b.category !== 'sfx')
+                  : page.demoBlocks;
+              const detectedOnly = filteredDemo.map((b) => ({
+                ...cloneBlocks([b])[0],
+                translatedText: '',
+              }));
+              patchPage(page.id, (p) => ({
+                ...p,
+                blocks: detectedOnly,
+                hasDetected: true,
+                status: p.hasTranslated ? 'translated' : p.hasCleaned ? 'cleaned' : 'detected',
+              }));
+              successCount++;
+              continue;
+            }
+            throw new Error('กรุณาใส่ Gemini API Key ในแท็บ "ตั้งค่า & ศัพท์" เพื่อดึงข้อความจากภาพที่คุณอัปโหลด');
+          }
+
+          const { base64, mimeType } = await getApiImagePayload(page);
+          const result = await runDetectTextBlocks(
+            {
+              imageBase64: base64,
+              mimeType,
+              readingDirection: s.readingDirection,
+              sourceLanguage: s.sourceLanguage,
+              includeSfx: s.cleaningScope !== 'keep_sfx',
+              model: s.textModel,
+            },
+            s.apiKey,
+            hasServerKeyRef.current
+          );
+
+          const textBlocks = result.blocks.map((raw) =>
+            rawBlockToTextBlock(raw, page.width, page.height)
+          );
+          patchPage(page.id, (p) => ({
+            ...p,
+            blocks: textBlocks,
+            hasDetected: true,
+            status: p.hasCleaned ? 'cleaned' : 'detected',
+            hasTranslated: false,
+          }));
+          successCount++;
+        } catch (err) {
+          const msg = formatGeminiErrorInThai(err);
+          patchPage(page.id, (p) => ({
+            ...p,
+            status: 'error',
+            errorMessage: msg,
+            failedStep: 'detect',
+          }));
+          pushToast({
+            type: 'error',
+            title: `ดึงข้อความไม่สำเร็จ: ${page.name}`,
+            message: msg,
+            retryAction: { label: 'ลองใหม่', pageId: page.id, step: 'detect' },
+          });
+        }
+      }
+
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      if (successCount > 0) {
+        pushToast({
+          type: 'success',
+          title: `ตรวจจับข้อความสำเร็จ ${successCount}/${targets.length} หน้า`,
+          message: liveApi ? `ใช้โมเดล ${s.textModel}` : 'โหมดสาธิต (ใส่ API Key เพื่อใช้ Gemini Live)',
+        });
+      }
+    },
+    [patchPage, pushToast]
+  );
+
+  // === STEP 2B: Image Cleaning (AI Redraw / Local Clean) ===
+  const cleanPages = useCallback(
+    async (targetIds?: string[]) => {
+      const targets = targetIds
+        ? pagesRef.current.filter((p) => targetIds.includes(p.id))
+        : pagesRef.current;
+      if (targets.length === 0) return;
+
+      const s = settingsRef.current;
+      const liveApi = Boolean(s.apiKey.trim()) || hasServerKeyRef.current;
+      let successCount = 0;
+
+      const scopeLabel = s.cleaningScope === 'keep_sfx' ? 'คง SFX ไว้' : 'ลบทั้งหมด + SFX';
+      const modeText =
+        s.cleaningMode === 'local'
+          ? `คลีนไว Local • ${scopeLabel}`
+          : liveApi
+          ? `AI วาดพื้นหลัง (${s.imageModel}) • ${scopeLabel}`
+          : `โหมดสาธิตคลีนภาพ • ${scopeLabel}`;
+
+      setProgress({
+        active: true,
+        stepLabel: `2/3 กำลังคลีนภาพ: ${modeText}...`,
+        current: 0,
+        total: targets.length,
+      });
+
+      for (let i = 0; i < targets.length; i++) {
+        const page = pagesRef.current.find((p) => p.id === targets[i].id) ?? targets[i];
+        setProgress((prev) => ({ ...prev, current: i + 1, detail: page.name }));
+        patchPage(page.id, (p) => ({ ...p, status: 'processing', errorMessage: undefined }));
+
+        try {
+          if (s.cleaningMode === 'local') {
+            if (page.blocks.length === 0) {
+              throw new Error('กรุณากด "1. ดึงข้อความ" ก่อนใช้โหมดคลีนไว Local Clean');
+            }
+            const cleanedUrl = await cleanPageLocally(
+              page.originalUrl,
+              page.blocks,
+              s.cleaningScope
+            );
+            patchPage(page.id, (p) => ({
+              ...p,
+              cleanedUrl,
+              cleanedMode: 'local',
+              hasCleaned: true,
+              status: p.hasTranslated ? 'translated' : 'cleaned',
+            }));
+            successCount++;
+            continue;
+          }
+
+          if (!liveApi) {
+            const demoTarget =
+              s.cleaningScope === 'keep_sfx'
+                ? page.demoCleanedKeepSfxUrl ?? page.demoCleanedUrl
+                : page.demoCleanedUrl;
+            if (demoTarget) {
+              await delay(550);
+              patchPage(page.id, (p) => ({
+                ...p,
+                cleanedUrl: demoTarget,
+                cleanedMode: 'ai',
+                hasCleaned: true,
+                status: p.hasTranslated ? 'translated' : 'cleaned',
+              }));
+              successCount++;
+              continue;
+            }
+            // Fallback gracefully to local clean if blocks exist
+            if (page.blocks.length > 0) {
+              const cleanedUrl = await cleanPageLocally(
+                page.originalUrl,
+                page.blocks,
+                s.cleaningScope
+              );
+              patchPage(page.id, (p) => ({
+                ...p,
+                cleanedUrl,
+                cleanedMode: 'local',
+                hasCleaned: true,
+                status: p.hasTranslated ? 'translated' : 'cleaned',
+              }));
+              successCount++;
+              continue;
+            }
+            throw new Error('กรุณาใส่ Gemini API Key เพื่อใช้ Nano Banana คลีนภาพ หรือสลับเป็นโหมด "คลีนไว Local"');
+          }
+
+          const { base64, mimeType } = await getApiImagePayload(page);
+          const result = await runCleanPageWithAI(
+            {
+              imageBase64: base64,
+              mimeType,
+              cleaningScope: s.cleaningScope,
+              model: s.imageModel,
+            },
+            s.apiKey,
+            hasServerKeyRef.current
+          );
+          patchPage(page.id, (p) => ({
+            ...p,
+            cleanedUrl: result.imageDataUrl,
+            cleanedMode: 'ai',
+            hasCleaned: true,
+            status: p.hasTranslated ? 'translated' : 'cleaned',
+          }));
+          successCount++;
+        } catch (err) {
+          const msg = formatGeminiErrorInThai(err);
+          patchPage(page.id, (p) => ({
+            ...p,
+            status: 'error',
+            errorMessage: msg,
+            failedStep: 'clean',
+          }));
+          pushToast({
+            type: 'error',
+            title: `คลีนภาพไม่สำเร็จ: ${page.name}`,
+            message: msg,
+            retryAction: { label: 'ลองใหม่', pageId: page.id, step: 'clean' },
+          });
+        }
+      }
+
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      if (successCount > 0) {
+        updateLayers({ cleaned: true });
+        pushToast({
+          type: 'success',
+          title: `คลีนภาพสำเร็จ ${successCount}/${targets.length} หน้า`,
+          message: `โหมด: ${modeText}`,
+        });
+      }
+    },
+    [patchPage, pushToast, updateLayers]
+  );
+
+  // === STEP 3: Context-Aware Batch Translation ===
+  const translatePages = useCallback(
+    async (targetIds?: string[]) => {
+      const targets = (
+        targetIds
+          ? pagesRef.current.filter((p) => targetIds.includes(p.id))
+          : pagesRef.current
+      ).filter((p) => p.blocks.length > 0);
+
+      if (targets.length === 0) {
+        pushToast({
+          type: 'warning',
+          title: 'ยังไม่มีข้อความให้แปล',
+          message: 'กรุณากด "1. ดึงข้อความ" ก่อนเริ่มแปลภาษาไทย',
+        });
+        return;
+      }
+
+      const s = settingsRef.current;
+      const g = glossaryRef.current;
+      const liveApi = Boolean(s.apiKey.trim()) || hasServerKeyRef.current;
+      const totalBatches = Math.ceil(targets.length / TRANSLATION_BATCH_SIZE);
+      let rollingSummary = '';
+      let translatedPageCount = 0;
+
+      setProgress({
+        active: true,
+        stepLabel: liveApi ? '3/3 กำลังแปลบริบทต่อเนื่องเป็นภาษาไทย...' : '3/3 กำลังแปลภาษาไทย (โหมดสาธิต)...',
+        current: 0,
+        total: totalBatches,
+      });
+
+      for (let bIdx = 0; bIdx < totalBatches; bIdx++) {
+        const batch = targets.slice(
+          bIdx * TRANSLATION_BATCH_SIZE,
+          (bIdx + 1) * TRANSLATION_BATCH_SIZE
+        );
+        setProgress((prev) => ({
+          ...prev,
+          current: bIdx + 1,
+          detail: `ชุดที่ ${bIdx + 1}/${totalBatches} (${batch.length} หน้า)`,
+        }));
+
+        for (const p of batch) {
+          patchPage(p.id, (curr) => ({ ...curr, status: 'processing', errorMessage: undefined }));
+        }
+
+        try {
+          if (!liveApi) {
+            await delay(480);
+            let appliedAny = false;
+            for (const p of batch) {
+              if (p.demoBlocks && p.demoBlocks.length > 0) {
+                appliedAny = true;
+                patchPage(p.id, (curr) => ({
+                  ...curr,
+                  blocks: curr.blocks.map((blk) => {
+                    const demoMatch = p.demoBlocks!.find((d) => d.id === blk.id);
+                    const nextText = demoMatch?.translatedText || blk.translatedText || blk.originalText;
+                    const fitted = autoFitBlockFontSize(blk, nextText);
+                    return {
+                      ...blk,
+                      translatedText: nextText,
+                      style: { ...blk.style, fontSize: fitted },
+                    };
+                  }),
+                  hasTranslated: true,
+                  status: 'translated',
+                }));
+                translatedPageCount++;
+              }
+            }
+            if (!appliedAny) {
+              throw new Error('กรุณาใส่ Gemini API Key เพื่อแปลข้อความจริงของคุณ');
+            }
+            continue;
+          }
+
+          const result = await runTranslatePagesBatch(
+            {
+              pages: batch.map((p) => ({
+                pageId: p.id,
+                pageName: p.name,
+                blocks: p.blocks.map((b) => ({
+                  id: b.id,
+                  category: b.category,
+                  originalText: b.originalText,
+                  isVertical: b.isVertical,
+                })),
+              })),
+              sourceLanguage: s.sourceLanguage,
+              tonePreset: s.tonePreset,
+              glossary: g,
+              rollingSummary,
+              model: s.textModel,
+            },
+            s.apiKey,
+            hasServerKeyRef.current
+          );
+
+          rollingSummary = result.rollingSummary || rollingSummary;
+
+          for (const p of batch) {
+            const pageRes = result.pages.find((rp) => rp.pageId === p.id);
+            const map = new Map<string, string>(
+              (pageRes?.translations ?? []).map((t) => [t.blockId, t.translatedText])
+            );
+
+            patchPage(p.id, (curr) => ({
+              ...curr,
+              blocks: curr.blocks.map((blk) => {
+                const nextText = map.get(blk.id) ?? blk.translatedText;
+                const fitted = autoFitBlockFontSize(blk, nextText);
+                return {
+                  ...blk,
+                  translatedText: nextText,
+                  style: { ...blk.style, fontSize: fitted },
+                };
+              }),
+              hasTranslated: true,
+              status: 'translated',
+            }));
+            translatedPageCount++;
+          }
+        } catch (err) {
+          const msg = formatGeminiErrorInThai(err);
+          for (const p of batch) {
+            patchPage(p.id, (curr) => ({
+              ...curr,
+              status: 'error',
+              errorMessage: msg,
+              failedStep: 'translate',
+            }));
+          }
+          pushToast({
+            type: 'error',
+            title: `แปลภาษาชุดที่ ${bIdx + 1} ไม่สำเร็จ`,
+            message: msg,
+            retryAction: { label: 'ลองใหม่', step: 'translate' },
+          });
+        }
+      }
+
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      if (translatedPageCount > 0) {
+        updateLayers({ text: true });
+        pushToast({
+          type: 'success',
+          title: `แปลไทยสำเร็จ ${translatedPageCount} หน้า`,
+          message: 'จัดขนาดฟอนต์อัตโนมัติ (Auto-Fit) และตัดคำไทยตามพยางค์แล้ว',
+        });
+      }
+    },
+    [patchPage, pushToast, updateLayers]
+  );
+
+  // Full 1-Click Auto All Pipeline
+  const runAutoAll = useCallback(async () => {
+    if (pagesRef.current.length === 0) return;
+    await detectPages();
+    await cleanPages();
+    await translatePages();
+  }, [detectPages, cleanPages, translatePages]);
+
+  const retryFailedPage = useCallback(
+    async (page: MangaPage) => {
+      if (page.failedStep === 'clean') await cleanPages([page.id]);
+      else if (page.failedStep === 'translate') await translatePages([page.id]);
+      else await detectPages([page.id]);
+    },
+    [detectPages, cleanPages, translatePages]
+  );
+
+  const retryFromToast = useCallback(
+    async (toast: ToastMessage) => {
+      dismissToast(toast.id);
+      const step = toast.retryAction?.step;
+      const pid = toast.retryAction?.pageId;
+      if (step === 'clean') await cleanPages(pid ? [pid] : undefined);
+      else if (step === 'translate') await translatePages(pid ? [pid] : undefined);
+      else await detectPages(pid ? [pid] : undefined);
+    },
+    [dismissToast, detectPages, cleanPages, translatePages]
+  );
+
+  // Step 5: Exports
+  const handleExportCurrentPage = useCallback(
+    async (format: 'png' | 'webp') => {
+      if (!activePage) return;
+      try {
+        setProgress({
+          active: true,
+          stepLabel: `กำลังส่งออก ${format.toUpperCase()}...`,
+          current: 1,
+          total: 1,
+          detail: activePage.name,
+        });
+        const filename = await exportCurrentPage(activePage, format);
+        pushToast({
+          type: 'success',
+          title: 'ส่งออกไฟล์เรียบร้อย',
+          message: filename,
+        });
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'ส่งออกไม่สำเร็จ',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      }
+    },
+    [activePage, pushToast]
+  );
+
+  const handleExportZip = useCallback(
+    async (format: 'png' | 'webp') => {
+      if (pagesRef.current.length === 0) return;
+      try {
+        setProgress({
+          active: true,
+          stepLabel: 'กำลังรวมไฟล์ .ZIP...',
+          current: 0,
+          total: pagesRef.current.length,
+        });
+        const filename = await exportBatchZip(pagesRef.current, format, (current, total, name) =>
+          setProgress((p) => ({ ...p, current, total, detail: name }))
+        );
+        pushToast({
+          type: 'success',
+          title: 'ส่งออกไฟล์ .ZIP สำเร็จ',
+          message: filename,
+        });
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'ส่งออก .ZIP ไม่สำเร็จ',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+      }
+    },
+    [pushToast]
+  );
+
+  const handleExportStitch = useCallback(async () => {
+    if (pagesRef.current.length === 0) return;
+    try {
+      setProgress({
+        active: true,
+        stepLabel: 'กำลังต่อภาพยาว Manhwa...',
+        current: 0,
+        total: pagesRef.current.length,
+      });
+      const { filename, wasScaled } = await exportStitchedManhwaPng(
+        pagesRef.current,
+        (current, total, name) => setProgress((p) => ({ ...p, current, total, detail: name }))
+      );
+      pushToast({
+        type: 'success',
+        title: 'ต่อภาพยาว Manhwa สำเร็จ',
+        message: wasScaled
+          ? `${filename} (ปรับสเกลอัตโนมัติให้ไม่เกินขีดจำกัดเบราว์เซอร์)`
+          : filename,
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'ต่อภาพยาวไม่สำเร็จ',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+    }
+  }, [pushToast]);
+
+  const handleExportCurrentPagePsd = useCallback(async () => {
+    if (!activePage) return;
+    try {
+      setProgress({
+        active: true,
+        stepLabel: 'กำลังสร้างไฟล์ PSD แยกเลเยอร์...',
+        current: 1,
+        total: 1,
+        detail: activePage.name,
+      });
+      const filename = await exportCurrentPagePsd(activePage);
+      pushToast({
+        type: 'success',
+        title: 'ส่งออก PSD แยกเลเยอร์สำเร็จ',
+        message: `${filename} (Original / Cleaned Background / Thai Typography)`,
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'ส่งออก PSD ไม่สำเร็จ',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+    }
+  }, [activePage, pushToast]);
+
+  const handleExportBatchPsdZip = useCallback(async () => {
+    if (pagesRef.current.length === 0) return;
+    try {
+      setProgress({
+        active: true,
+        stepLabel: 'กำลังสร้าง PSD ทุกหน้าเป็น .ZIP...',
+        current: 0,
+        total: pagesRef.current.length,
+      });
+      const filename = await exportBatchPsdZip(pagesRef.current, (current, total, name) =>
+        setProgress((p) => ({ ...p, current, total, detail: name }))
+      );
+      pushToast({
+        type: 'success',
+        title: 'ส่งออก PSD แยกเลเยอร์ (.ZIP) สำเร็จ',
+        message: filename,
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'ส่งออก PSD .ZIP ไม่สำเร็จ',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+    }
+  }, [pushToast]);
+
+  const handleExportPdf = useCallback(async () => {
+    if (pagesRef.current.length === 0) return;
+    try {
+      setProgress({
+        active: true,
+        stepLabel: 'กำลังรวมทุกหน้าเป็นไฟล์ .PDF...',
+        current: 0,
+        total: pagesRef.current.length,
+      });
+      const filename = await exportAllPagesPdf(pagesRef.current, (current, total, name) =>
+        setProgress((p) => ({ ...p, current, total, detail: name }))
+      );
+      pushToast({
+        type: 'success',
+        title: 'ส่งออกเป็น PDF สำเร็จ',
+        message: filename,
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'ส่งออก PDF ไม่สำเร็จ',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setProgress({ active: false, stepLabel: '', current: 0, total: 0 });
+    }
+  }, [pushToast]);
+
+  // Global keyboard shortcuts (Ctrl+Z, Ctrl+Shift+Z, Ctrl+D, Delete)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT';
+      if (inInput) return;
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        undo();
+      } else if (mod && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+        e.preventDefault();
+        redo();
+      } else if (mod && e.key.toLowerCase() === 'd' && selectedBlockId) {
+        e.preventDefault();
+        duplicateBlock(selectedBlockId);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlockId) {
+        e.preventDefault();
+        deleteBlock(selectedBlockId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [undo, redo, selectedBlockId, duplicateBlock, deleteBlock]);
+
+  return {
+    pages,
+    activePage,
+    activePageId,
+    selectedBlockId,
+    rightTab,
+    settings,
+    glossary,
+    hasServerKey,
+    hasApiKey,
+    layers,
+    progress,
+    toasts,
+    canUndo,
+    canRedo,
+    setRightTab,
+    setSelectedBlockId,
+    selectPage,
+    updateSettings,
+    updateLayers,
+    handleUploadFiles,
+    loadSampleManga,
+    loadSampleManhwa,
+    movePage,
+    deletePage,
+    slicePageManually,
+    updateBlock,
+    updateBlockStyle,
+    applyStyleToAllInPage,
+    autoFitBlock,
+    autoFitAllInPage,
+    addTextBlock,
+    duplicateBlock,
+    deleteBlock,
+    commitHistorySnapshot,
+    undo,
+    redo,
+    addGlossaryEntry,
+    updateGlossaryEntry,
+    deleteGlossaryEntry,
+    detectPages,
+    cleanPages,
+    translatePages,
+    runAutoAll,
+    retryFailedPage,
+    retryFromToast,
+    dismissToast,
+    handleExportCurrentPage,
+    handleExportCurrentPagePsd,
+    handleExportZip,
+    handleExportBatchPsdZip,
+    handleExportPdf,
+    handleExportStitch,
+  };
+}
