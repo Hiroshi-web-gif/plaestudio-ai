@@ -988,56 +988,58 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           )}
         </div>
 
-        {/* Dual-Mode Magic Healing Brush Sub-Toolbar */}
-        {brushToolActive && (
-          <div className="absolute bottom-14 sm:bottom-16 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#181B24]/95 border border-violet-500/45 backdrop-blur-xl shadow-2xl select-none max-w-[calc(100%-12px)]">
-            <div className="flex items-center bg-[#0F1117] border border-[#2A3042] rounded-lg p-0.5">
-              <button
-                id="btn-brush-diffusion"
-                onClick={() => setBrushMode('diffusion')}
-                className={`h-6.5 px-2 rounded-md text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  brushMode === 'diffusion'
-                    ? 'bg-sky-600 text-white'
-                    : 'text-[#94A0B8] hover:text-white'
-                }`}
-                title="เกลี่ยสีเรียบ เหมาะกับบอลลูนและพื้นหลังไล่สี"
-              >
-                เกลี่ยสีเรียบ (Diffusion)
-              </button>
-              <button
-                id="btn-brush-patch"
-                onClick={() => setBrushMode('patch')}
-                className={`h-6.5 px-2 rounded-md text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  brushMode === 'patch'
-                    ? 'bg-violet-600 text-white'
-                    : 'text-[#94A0B8] hover:text-white'
-                }`}
-                title="ซ่อมลายสกรีนโทน/เส้นสปีด/ฉากหลังด้วย Exemplar Patch Inpainting"
-              >
-                ซ่อมลายฉากหลัง (Content-Aware Patch)
-              </button>
+        {/* Floating Bottom Toolbar Stack (Brush Sub-Toolbar + Main Toolbar) */}
+        <div className="absolute bottom-2 sm:bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5 max-w-[calc(100%-12px)] sm:max-w-[calc(100%-24px)] select-none pointer-events-none">
+          {/* Dual-Mode Magic Healing Brush Sub-Toolbar */}
+          {brushToolActive && (
+            <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#181B24]/95 border border-violet-500/45 backdrop-blur-xl shadow-2xl">
+              <div className="flex items-center bg-[#0F1117] border border-[#2A3042] rounded-lg p-0.5">
+                <button
+                  id="btn-brush-diffusion"
+                  onClick={() => setBrushMode('diffusion')}
+                  className={`h-6.5 px-2 rounded-md text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    brushMode === 'diffusion'
+                      ? 'bg-sky-600 text-white'
+                      : 'text-[#94A0B8] hover:text-white'
+                  }`}
+                  title="เกลี่ยสีเรียบ เหมาะกับบอลลูนและพื้นหลังไล่สี"
+                >
+                  เกลี่ยสีเรียบ (Diffusion)
+                </button>
+                <button
+                  id="btn-brush-patch"
+                  onClick={() => setBrushMode('patch')}
+                  className={`h-6.5 px-2 rounded-md text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    brushMode === 'patch'
+                      ? 'bg-violet-600 text-white'
+                      : 'text-[#94A0B8] hover:text-white'
+                  }`}
+                  title="ซ่อมลายสกรีนโทน/เส้นสปีด/ฉากหลังด้วย Exemplar Patch Inpainting"
+                >
+                  ซ่อมลายฉากหลัง (Content-Aware Patch)
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5 px-1">
+                <span className="text-[10px] text-[#94A0B8] whitespace-nowrap">ขนาดแปรง</span>
+                <input
+                  id="slider-brush-size"
+                  type="range"
+                  min={12}
+                  max={64}
+                  step={2}
+                  value={brushSize}
+                  onChange={(e) => setBrushSize(Number(e.target.value))}
+                  className="w-20 studio-slider"
+                />
+                <span className="text-[10px] font-semibold text-white tabular-nums w-7 text-right">
+                  {brushSize}px
+                </span>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5 px-1">
-              <span className="text-[10px] text-[#94A0B8] whitespace-nowrap">ขนาดแปรง</span>
-              <input
-                id="slider-brush-size"
-                type="range"
-                min={12}
-                max={64}
-                step={2}
-                value={brushSize}
-                onChange={(e) => setBrushSize(Number(e.target.value))}
-                className="w-20 studio-slider"
-              />
-              <span className="text-[10px] font-semibold text-white tabular-nums w-7 text-right">
-                {brushSize}px
-              </span>
-            </div>
-          </div>
-        )}
+          )}
 
-        {/* Floating Bottom Toolbar */}
-        <div className="absolute bottom-2 sm:bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-1 px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-xl sm:rounded-2xl bg-[#181B24]/92 border border-[#323A52] backdrop-blur-xl shadow-2xl select-none max-w-[calc(100%-12px)] sm:max-w-[calc(100%-24px)]">
+          {/* Main Floating Bottom Toolbar */}
+          <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-xl sm:rounded-2xl bg-[#181B24]/92 border border-[#323A52] backdrop-blur-xl shadow-2xl">
           {/* Select / Pan / Magic Healing Brush tool */}
           <div className="flex items-center bg-[#0F1117] border border-[#2A3042] rounded-lg p-0.5 shrink-0">
             <button
@@ -1198,6 +1200,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             <Eraser className="w-3 h-3 shrink-0" />
             <span>{cleaningScope === 'keep_sfx' ? 'คง SFX ไว้' : 'ลบทั้งหมด + SFX'}</span>
           </button>
+          </div>
         </div>
       </div>
 
